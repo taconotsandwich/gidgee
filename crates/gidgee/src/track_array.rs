@@ -273,12 +273,14 @@ impl TrackArrayTransformf {
     }
 
     /// Per-bone descriptions.
+    #[must_use = "returns the per-bone track descriptions"]
     #[inline]
     pub fn descriptions(&self) -> &[TrackDescTransformf] {
         &self.descs
     }
 
     /// Returns the sample pose slice (`len == num_tracks`) at `sample_index`.
+    #[must_use = "returns the pose slice for the requested sample"]
     #[inline]
     pub fn pose_at(&self, sample_index: usize) -> &[Vqv] {
         let start = sample_index * self.num_tracks;
@@ -389,6 +391,7 @@ impl TrackArrayScalarf {
     }
 
     /// Per-track descriptions.
+    #[must_use = "returns the per-track scalar descriptions"]
     #[inline]
     pub fn descriptions(&self) -> &[TrackDescScalarf] {
         &self.descs
