@@ -91,12 +91,11 @@ jobs:
       - name: Discharge 18 Z3 SMT theorems
         working-directory: gidgee
         run: python3 formal_proofs/verify_z3.py
-      - name: Run 12 Kani Rust Verifier proof harnesses
+      - name: Run 13 Kani Rust Verifier proof harnesses
         uses: model-checking/kani-github-action@v1
         with:
           working-directory: gidgee
-          args: -p gidgee
-          rustflags: "--cfg glam_scalar_math"
+          args: -p gidgee -j
       - name: Run Nightly Miri Undefined-Behavior checks (Stacked & Tree Borrows)
         working-directory: gidgee
         env:

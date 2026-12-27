@@ -24,9 +24,11 @@ pub const K_SEGMENT_RAW_BITS_MARKER: u8 = 31;
 #[inline]
 pub fn fnv1a_32(bytes: &[u8]) -> u32 {
     let mut acc: u32 = 0x811c_9dc5;
-    for &b in bytes {
-        acc ^= u32::from(b);
+    let mut i = 0;
+    while i < bytes.len() {
+        acc ^= u32::from(bytes[i]);
         acc = acc.wrapping_mul(0x0100_0193);
+        i += 1;
     }
     acc
 }

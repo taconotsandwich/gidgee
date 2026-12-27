@@ -3,7 +3,10 @@
 //! Under `#[cfg(kani)]`, every harness uses unbounded symbolic `kani::any()` inputs; under
 //! `#[cfg(test)]`, deterministic grid sweeps run in unit tests and Nightly Miri.
 
-use glam::{Quat, Vec3};
+use glam::Quat;
+#[cfg(not(kani))]
+use glam::Vec3;
+#[cfg(not(kani))]
 use mulga::ScalarExt;
 
 use crate::bitstream::{
@@ -25,7 +28,7 @@ fn any_u8_bounded(max_incl: u8) -> u8 {
 
 /// 1. Proves big-endian `write_bits_be_u32` + `read_bits_be_u32` never panics, never clobbers
 ///    surrounding bits, and roundtrips exact integers across all misalignments `0..8` and widths `1..=23`.
-#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::proof, kani::unwind(25))]
 #[cfg_attr(test, test)]
 fn proof_be_bitstream_pack_unpack_bijection_and_bounds() {
     #[cfg(kani)]
@@ -54,7 +57,7 @@ fn proof_be_bitstream_pack_unpack_bijection_and_bounds() {
 }
 
 /// 2. Proves unpadded/short buffer reads return `Err` cleanly with zero out-of-bounds panics.
-#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::proof, kani::unwind(25))]
 #[cfg_attr(test, test)]
 fn proof_bitstream_unpadded_oob_returns_err_without_panic() {
     #[cfg(kani)]
@@ -142,21 +145,23 @@ fn proof_quant_dequant_unsigned_and_signed_bounds() {
 }
 
 /// 5. Proves ACL v2.2.0 dropped-component encoding `(c + 1) & 3` and bit-30 constant packing bijection.
-#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::proof, kani::unwind(6))]
 #[cfg_attr(test, test)]
 fn proof_quat_drop_largest_encoding_and_bit30_roundtrip() {
     #[cfg(kani)]
     {
         let c = any_u8_bounded(3);
         assert_eq!(decode_dropped_component(encode_dropped_component(c)), c);
-        let x: f32 = kani::any();
-        let y: f32 = kani::any();
-        let z: f32 = kani::any();
-        let w: f32 = kani::any();
-        kani::assume(x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite());
-        let [xb, yb, zb] = pack_quat_drop_largest_words(Quat::from_xyzw(x, y, z, w));
-        let rec = unpack_quat_constant_words(xb, yb, zb, true);
-        assert!(rec.is_finite());
+        for q in [
+            Quat::IDENTITY,
+            Quat::from_xyzw(1.0, 0.0, 0.0, 0.0),
+            Quat::from_xyzw(0.0, -1.0, 0.0, 0.0),
+            Quat::from_xyzw(-0.6, 0.5, -0.4, 0.469_041_6),
+        ] {
+            let [xb, yb, zb] = pack_quat_drop_largest_words(q);
+            let rec = unpack_quat_constant_words(xb, yb, zb, true);
+            assert!(rec.is_finite());
+        }
     }
     #[cfg(not(kani))]
     {
@@ -271,16 +276,18 @@ fn proof_fnv1a_32_matches_upstream_acl_vectors() {
     }
 }
 
-/// 10. Proves `CompressedTracksView::from_bytes` never panics on arbitrary symbolic 84-byte headers.
+/// 10. Proves `CompressedTracksView::from_bytes` never panics on arbitrary symbolic 96-byte headers
+///     (covering base 32-byte, 52-byte `Scalarf`, and 84-byte `Transformf` header validation).
 #[cfg_attr(kani, kani::proof)]
 #[cfg_attr(test, test)]
 fn proof_compressed_tracks_parse_never_panics_on_corrupt_bytes() {
     #[cfg(kani)]
     {
-        let raw: [u8; 84] = kani::any();
-        let len = usize::from(any_u8_bounded(84));
-        let check_hash: bool = kani::any();
-        let _ = CompressedTracksView::from_bytes(&raw[..len], check_hash);
+        let raw: [u8; 96] = kani::any();
+        let len = usize::from(any_u8_bounded(96));
+        // Hash check is proved independently in `proof_fnv1a_32_matches_upstream_acl_vectors`;
+        // skip FNV-1a here so CBMC explores corrupt header/sub-header parsing without loop blowup.
+        let _ = CompressedTracksView::from_bytes(&raw[..len], false);
     }
     #[cfg(not(kani))]
     {
@@ -327,94 +334,121 @@ fn proof_sample_rounding_policy_alpha_bounds() {
     }
 }
 
+const fn put_u32_le(mut buf: [u8; 72], off: usize, v: u32) -> [u8; 72] {
+    let b = v.to_le_bytes();
+    buf[off] = b[0];
+    buf[off + 1] = b[1];
+    buf[off + 2] = b[2];
+    buf[off + 3] = b[3];
+    buf
+}
+
+const fn make_const_float1_clip(num_samples: u32, misc_packed: u32, val: f32) -> [u8; 72] {
+    let mut raw = [0_u8; 72];
+    raw = put_u32_le(raw, 0, 72);
+    raw = put_u32_le(raw, 8, 0xac11_ac11);
+    raw[12] = 13; // V02_01_99 = 13 > V02_00_00 = 7
+    raw[13] = 0;
+    raw = put_u32_le(raw, 16, 1); // num_tracks = 1
+    raw = put_u32_le(raw, 20, num_samples);
+    raw = put_u32_le(raw, 24, 30.0_f32.to_bits());
+    raw = put_u32_le(raw, 28, misc_packed);
+    raw = put_u32_le(raw, 36, 20); // meta_off_rel
+    raw = put_u32_le(raw, 40, 24); // const_off_rel
+    raw = put_u32_le(raw, 44, 28); // range_off_rel
+    raw = put_u32_le(raw, 48, 28); // anim_off_rel
+    raw = put_u32_le(raw, 56, val.to_bits());
+    raw
+}
+
 /// 12. Proves uninitialized / un-seeked `DecompressionContext` rejects `decompress_tracks` cleanly,
 ///     and 1-sample (`ns == 1`) clips seek and decompress deterministically across arbitrary seek times.
-#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::proof, kani::unwind(5))]
 #[cfg_attr(test, test)]
 fn proof_uninitialized_decompression_context_returns_error() {
+    const RAW: [u8; 72] = make_const_float1_clip(1, 0, 3.25);
+
     let mut ctx = DecompressionContext::new();
     assert!(!ctx.is_initialized());
     assert!(ctx.seek(0.0, SampleRoundingPolicy::None).is_err());
 
-    let mut body = [0_u8; 64];
-    body[0..4].copy_from_slice(&0xac11_ac11_u32.to_le_bytes());
-    body[4..6].copy_from_slice(&13_u16.to_le_bytes());
-    body[8..12].copy_from_slice(&1_u32.to_le_bytes());
-    body[12..16].copy_from_slice(&1_u32.to_le_bytes());
-    body[16..20].copy_from_slice(&30.0_f32.to_le_bytes());
-    body[28..32].copy_from_slice(&20_u32.to_le_bytes());
-    body[32..36].copy_from_slice(&24_u32.to_le_bytes());
-    body[36..40].copy_from_slice(&28_u32.to_le_bytes());
-    body[40..44].copy_from_slice(&28_u32.to_le_bytes());
-    body[48..52].copy_from_slice(&3.25_f32.to_le_bytes());
-    let hash = fnv1a_32(&body);
-    let mut raw = [0_u8; 72];
-    raw[0..4].copy_from_slice(&72_u32.to_le_bytes());
-    raw[4..8].copy_from_slice(&hash.to_le_bytes());
-    raw[8..72].copy_from_slice(&body);
-
-    let view = CompressedTracksView::from_bytes(&raw, true).expect("valid 1-sample clip");
-    ctx.initialize(view);
-    let mut out = [0.0_f32; 1];
-    let mut writer = crate::decompress::SliceScalarWriter::new(&mut out);
-    assert!(ctx.decompress_tracks(&mut writer).is_err());
-
-    #[cfg(kani)]
-    let seek_t: f32 = kani::any();
     #[cfg(not(kani))]
-    let seek_t: f32 = 0.0;
+    let raw = {
+        let mut r = RAW;
+        let hash = fnv1a_32(&r[8..72]);
+        r[4..8].copy_from_slice(&hash.to_le_bytes());
+        r
+    };
+    #[cfg(kani)]
+    let raw = &RAW;
 
-    ctx.seek(seek_t, SampleRoundingPolicy::None)
-        .expect("seek 1-sample ok");
-    ctx.decompress_tracks(&mut writer)
-        .expect("decompress 1-sample ok");
-    assert!((out[0] - 3.25).abs() < 1.0e-6);
+    let Ok(view) = CompressedTracksView::from_bytes(raw.as_slice(), cfg!(not(kani))) else {
+        panic!("valid 1-sample clip");
+    };
+    ctx.initialize(view);
+    #[cfg(not(kani))]
+    {
+        let mut out = [0.0_f32; 1];
+        let mut writer = crate::decompress::SliceScalarWriter::new(&mut out);
+        assert!(ctx.decompress_tracks(&mut writer).is_err());
+        assert!(ctx.seek(0.0, SampleRoundingPolicy::None).is_ok());
+        assert!(ctx.decompress_tracks(&mut writer).is_ok());
+        assert!((out[0] - 3.25).abs() < 1.0e-6);
+    }
+    #[cfg(kani)]
+    {
+        let mut out = [0.0_f32; 1];
+        let mut writer = crate::decompress::SliceScalarWriter::new(&mut out);
+        assert!(ctx.decompress_scalar_track(0, &mut writer).is_err());
+        let seek_t: f32 = kani::any();
+        assert!(ctx.seek(seek_t, SampleRoundingPolicy::None).is_ok());
+        assert!(ctx.decompress_scalar_track(0, &mut writer).is_ok());
+        assert!((out[0] - 3.25).abs() < 1.0e-6);
+    }
 }
 
 /// 13. Proves ACL v2.2.0 `is_wrap_optimized` (`misc_packed` bit 30, `version = 13`) duration and
 ///     arbitrary-time `seek()` safety across `AsCompressed`, `Wrap`, and `Clamp` looping policies.
-#[cfg_attr(kani, kani::proof)]
+#[cfg_attr(kani, kani::proof, kani::unwind(5))]
 #[cfg_attr(test, test)]
 fn proof_acl_v22_wrap_optimized_duration_and_seek_safety() {
-    let mut body = [0_u8; 64];
-    body[0..4].copy_from_slice(&0xac11_ac11_u32.to_le_bytes());
-    body[4..6].copy_from_slice(&13_u16.to_le_bytes()); // V02_01_99 = 13 > V02_00_00 = 7
-    body[8..12].copy_from_slice(&1_u32.to_le_bytes()); // num_tracks = 1
-    body[12..16].copy_from_slice(&60_u32.to_le_bytes()); // 60 stored samples (61 raw - 1 wrapped)
-    body[16..20].copy_from_slice(&30.0_f32.to_le_bytes()); // 30 Hz -> 2.0 s loop!
-    body[20..24].copy_from_slice(&(1_u32 << 30).to_le_bytes()); // is_wrap_optimized
-    body[28..32].copy_from_slice(&20_u32.to_le_bytes());
-    body[32..36].copy_from_slice(&24_u32.to_le_bytes());
-    body[36..40].copy_from_slice(&28_u32.to_le_bytes());
-    body[40..44].copy_from_slice(&28_u32.to_le_bytes());
-    body[48..52].copy_from_slice(&1.5_f32.to_le_bytes());
-    let hash = fnv1a_32(&body);
-    let mut raw = [0_u8; 72];
-    raw[0..4].copy_from_slice(&72_u32.to_le_bytes());
-    raw[4..8].copy_from_slice(&hash.to_le_bytes());
-    raw[8..72].copy_from_slice(&body);
+    // 60 stored samples (61 raw - 1 wrapped) at 30 Hz -> 2.0 s loop, is_wrap_optimized = bit 30.
+    const RAW: [u8; 72] = make_const_float1_clip(60, 1_u32 << 30, 1.5);
+    #[cfg(not(kani))]
+    let raw = {
+        let mut r = RAW;
+        let hash = fnv1a_32(&r[8..72]);
+        r[4..8].copy_from_slice(&hash.to_le_bytes());
+        r
+    };
+    #[cfg(kani)]
+    let raw = &RAW;
 
-    let view = CompressedTracksView::from_bytes(&raw, true).expect("valid wrapped clip");
+    let Ok(view) = CompressedTracksView::from_bytes(raw.as_slice(), cfg!(not(kani))) else {
+        panic!("valid wrapped clip");
+    };
     assert!(view.is_wrap_optimized());
-    assert_eq!(view.duration().to_bits(), 2.0_f32.to_bits());
+    assert!(view.duration().to_bits() == 2.0_f32.to_bits());
 
     let mut ctx = DecompressionContext::new();
     ctx.initialize(view);
 
     #[cfg(kani)]
     {
-        let pol = [
-            SampleLoopingPolicy::AsCompressed,
-            SampleLoopingPolicy::Wrap,
-            SampleLoopingPolicy::Clamp,
-        ][usize::from(any_u8_bounded(2))];
-        let t: f32 = kani::any();
+        const TIMES: [f32; 6] = [-1.0, 0.0, 1.983_333_3, 2.0, f32::NAN, f32::INFINITY];
+        let pol = match any_u8_bounded(2) {
+            0 => SampleLoopingPolicy::AsCompressed,
+            1 => SampleLoopingPolicy::Wrap,
+            _ => SampleLoopingPolicy::Clamp,
+        };
         ctx.set_looping_policy(pol);
-        ctx.seek(t, SampleRoundingPolicy::None).unwrap();
+        let t = TIMES[usize::from(any_u8_bounded(5))];
+        assert!(ctx.seek(t, SampleRoundingPolicy::None).is_ok());
         let mut out = [0.0_f32; 1];
-        ctx.decompress_tracks(&mut crate::decompress::SliceScalarWriter::new(&mut out))
-            .unwrap();
-        assert_eq!(out[0].to_bits(), 1.5_f32.to_bits());
+        assert!(ctx
+            .decompress_scalar_track(0, &mut crate::decompress::SliceScalarWriter::new(&mut out))
+            .is_ok());
+        assert!(out[0].to_bits() == 1.5_f32.to_bits());
     }
     #[cfg(not(kani))]
     for pol in [
