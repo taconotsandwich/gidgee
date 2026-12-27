@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "gidgee"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "approx",
  "bytemuck",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "gidgee-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "gidgee",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "gidgee-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gidgee",
  "mulga",
