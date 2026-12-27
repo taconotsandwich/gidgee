@@ -2554,12 +2554,13 @@ impl<'a> DecompressionContext<'a> {
                 .ok_or(GidgeeError::CorruptedHeader("scalar range truncated"))?;
             let q0_i = unpack_nlane_const_i32x4::<3>(anim_buf, f0_base, nb)?;
             let inv_m = f32x4::splat(K_INV_MAX_VAL[usize::from(nb & 0x1F)]);
+            let v0 = acl_dequant_clip_f32x4(q0_i.round_float(), inv_m, ex_v, mn_v);
             let out_v = if self.frame1 == self.frame0 || alpha <= 0.0 {
-                (q0_i.round_float() * (ex_v * inv_m)) + mn_v
+                v0
             } else {
                 let q1_i = unpack_nlane_const_i32x4::<3>(anim_buf, f1_base, nb)?;
-                let qb = ((q1_i - q0_i).round_float() * f32x4::splat(alpha)) + q0_i.round_float();
-                (qb * (ex_v * inv_m)) + mn_v
+                let v1 = acl_dequant_clip_f32x4(q1_i.round_float(), inv_m, ex_v, mn_v);
+                rtm_lerp_f32x4(v0, v1, f32x4::splat(alpha))
             };
             writer.write_float3_simd4(0, out_v.to_array());
             return Ok(());
@@ -2578,7 +2579,7 @@ impl<'a> DecompressionContext<'a> {
                 let q0_i = unpack_nlane_const_i32x4::<3>(anim_buf, bo0, nb)?;
                 bo0 += usize::from(nb) * 3;
                 let inv_m = f32x4::splat(K_INV_MAX_VAL[usize::from(nb & 0x1F)]);
-                let out_v = (q0_i.round_float() * (ex_v * inv_m)) + mn_v;
+                let out_v = acl_dequant_clip_f32x4(q0_i.round_float(), inv_m, ex_v, mn_v);
                 #[allow(clippy::cast_possible_truncation)]
                 writer.write_float3_simd4(i as u32, out_v.to_array());
             }
@@ -2599,8 +2600,9 @@ impl<'a> DecompressionContext<'a> {
                 bo0 += step;
                 bo1 += step;
                 let inv_m = f32x4::splat(K_INV_MAX_VAL[usize::from(nb & 0x1F)]);
-                let qb = ((q1_i - q0_i).round_float() * alpha_v) + q0_i.round_float();
-                let out_v = (qb * (ex_v * inv_m)) + mn_v;
+                let v0 = acl_dequant_clip_f32x4(q0_i.round_float(), inv_m, ex_v, mn_v);
+                let v1 = acl_dequant_clip_f32x4(q1_i.round_float(), inv_m, ex_v, mn_v);
+                let out_v = rtm_lerp_f32x4(v0, v1, alpha_v);
                 #[allow(clippy::cast_possible_truncation)]
                 writer.write_float3_simd4(i as u32, out_v.to_array());
             }
@@ -2669,8 +2671,9 @@ impl<'a> DecompressionContext<'a> {
                 unpack_1lane_win_u64(anim_buf, o3, nb3),
             ])
             .round_float();
-            let qb = if same_f {
-                q0
+            let v0 = acl_dequant_clip_f32x4(q0, inv_m4, ex4, mn4);
+            let out4 = if same_f {
+                v0
             } else {
                 let p0 = bo1;
                 let p1 = p0 + usize::from(nb0);
@@ -2684,9 +2687,9 @@ impl<'a> DecompressionContext<'a> {
                     unpack_1lane_win_u64(anim_buf, p3, nb3),
                 ])
                 .round_float();
-                ((q1 - q0) * alpha_v) + q0
+                let v1 = acl_dequant_clip_f32x4(q1, inv_m4, ex4, mn4);
+                rtm_lerp_f32x4(v0, v1, alpha_v)
             };
-            let out4 = (qb * (ex4 * inv_m4)) + mn4;
             writer.write_float1_4(i as u32, out4.to_array());
             i += 4;
         }
@@ -2694,16 +2697,18 @@ impl<'a> DecompressionContext<'a> {
             let nb = K_BR_NUM_BITS_32[(mb & 0x1F) as usize];
             let mn = f32::from_le_bytes([rc8[0], rc8[1], rc8[2], rc8[3]]);
             let ex = f32::from_le_bytes([rc8[4], rc8[5], rc8[6], rc8[7]]);
+            let inv_m = K_INV_MAX_VAL[usize::from(nb & 0x1F)];
             let q0 = unpack_1lane_win_u64(anim_buf, bo0, nb) as f32;
             bo0 += usize::from(nb);
-            let qb = if same_f {
-                q0
+            let v0 = ((q0 * inv_m) * ex) + mn;
+            let val = if same_f {
+                v0
             } else {
                 let q1 = unpack_1lane_win_u64(anim_buf, bo1, nb) as f32;
                 bo1 += usize::from(nb);
-                ((q1 - q0) * alpha) + q0
+                let v1 = ((q1 * inv_m) * ex) + mn;
+                rtm_lerp_f32(v0, v1, alpha)
             };
-            let val = (qb * (ex * K_INV_MAX_VAL[usize::from(nb & 0x1F)])) + mn;
             writer.write_float1(i as u32, val);
             i += 1;
         }
@@ -3698,7 +3703,7 @@ fn decompress_scalar_all_typed<const NCOMP: usize, const IS_VEC4: bool, W: Track
                     let q0_i = unpack_nlane_const_i32x4::<NCOMP>(anim_buf, bo0, nb)?;
                     bo0 += usize::from(nb) * NCOMP;
                     let inv_m = f32x4::splat(K_INV_MAX_VAL[usize::from(nb & 0x1F)]);
-                    let out_v = (q0_i.round_float() * (ex_v * inv_m)) + mn_v;
+                    let out_v = acl_dequant_clip_f32x4(q0_i.round_float(), inv_m, ex_v, mn_v);
                     #[allow(clippy::cast_possible_truncation)]
                     write_scalar_out_v::<NCOMP, IS_VEC4, W>(writer, i as u32, out_v);
                 }
@@ -3718,8 +3723,9 @@ fn decompress_scalar_all_typed<const NCOMP: usize, const IS_VEC4: bool, W: Track
                     bo0 += step_bits;
                     bo1 += step_bits;
                     let inv_m = f32x4::splat(K_INV_MAX_VAL[usize::from(nb & 0x1F)]);
-                    let q_blend = ((q1_i - q0_i).round_float() * alpha_splat) + q0_i.round_float();
-                    let out_v = (q_blend * (ex_v * inv_m)) + mn_v;
+                    let v0 = acl_dequant_clip_f32x4(q0_i.round_float(), inv_m, ex_v, mn_v);
+                    let v1 = acl_dequant_clip_f32x4(q1_i.round_float(), inv_m, ex_v, mn_v);
+                    let out_v = rtm_lerp_f32x4(v0, v1, alpha_splat);
                     #[allow(clippy::cast_possible_truncation)]
                     write_scalar_out_v::<NCOMP, IS_VEC4, W>(writer, i as u32, out_v);
                 }
@@ -4056,7 +4062,7 @@ fn decompress_scalar_single_track<W: TrackWriter>(
                     a0
                 } else {
                     let a1 = read_raw_f32_be(anim_buf, bo1 + 32 * k)?;
-                    ((a1 - a0) * eff_alpha) + a0
+                    rtm_lerp_f32(a0, a1, eff_alpha)
                 };
                 if !val.is_finite() {
                     return Err(GidgeeError::CorruptedHeader("non-finite scalar raw sample"));
@@ -4085,7 +4091,7 @@ fn decompress_scalar_single_track<W: TrackWriter>(
                     .ok_or(GidgeeError::CorruptedHeader("scalar bit offset overflow"))?;
                 let q1 = unpack_nlane_be_le23(anim_buf, bo1, nb, ncomp)?;
                 let v1v = ((u32x4_to_f32x4(q1[0], q1[1], q1[2], q1[3]) * inv_m) * ex_v) + mn_v;
-                ((v1v - v0v) * f32x4::splat(eff_alpha)) + v0v
+                rtm_lerp_f32x4(v0v, v1v, f32x4::splat(eff_alpha))
             };
             if !f32x4_all_finite(out_v) {
                 return Err(GidgeeError::CorruptedHeader(
@@ -4778,7 +4784,7 @@ fn decompress_single_transform_slow<'a, W: TrackWriter>(
                             read_raw_f32_be(f1_ctx.anim_stream, t_bit1 + 32)?,
                             read_raw_f32_be(f1_ctx.anim_stream, t_bit1 + 64)?,
                         );
-                        (v0 * (1.0 - eff_alpha)) + (v1 * eff_alpha)
+                        rtm_lerp_vec3(v0, v1, eff_alpha)
                     }
                 }
             }
@@ -4886,7 +4892,7 @@ fn decompress_single_transform_slow<'a, W: TrackWriter>(
                                 s_sr_base1,
                                 num_segs > 1,
                             )?;
-                            ((v1 - v0) * eff_alpha) + v0
+                            rtm_lerp_vec3(v0, v1, eff_alpha)
                         }
                     } else {
                         decode_single_var_vec3_lerp(
@@ -4936,7 +4942,7 @@ fn decompress_single_transform_slow<'a, W: TrackWriter>(
                                 read_raw_f32_be(f1_ctx.anim_stream, s_bit1 + 64)?,
                             )
                         };
-                        (v0 * (1.0 - eff_alpha)) + (v1 * eff_alpha)
+                        rtm_lerp_vec3(v0, v1, eff_alpha)
                     }
                 }
             }
@@ -6458,7 +6464,7 @@ fn decompress_transform_scales_var<'a, W: TrackWriter>(
                                 if let Some(sr8) = sr_slice {
                                     let r01 = read_slice16_as_f32x4(&cr32[0..16]).to_array();
                                     let r23 = read_slice16_as_f32x4(&cr32[16..32]).to_array();
-                                    let mut rmin = f32x4::from([r01[0], r01[2], r23[0], r23[2]]);
+                                    let cmin = f32x4::from([r01[0], r01[2], r23[0], r23[2]]);
                                     let cext = f32x4::from([r01[1], r01[3], r23[1], r23[3]]);
                                     let inv_m4 = f32x4::from([
                                         K_INV_MAX_VAL[usize::from(nbs0[0])],
@@ -6466,7 +6472,7 @@ fn decompress_transform_scales_var<'a, W: TrackWriter>(
                                         K_INV_MAX_VAL[usize::from(nbs0[2])],
                                         K_INV_MAX_VAL[usize::from(nbs0[3])],
                                     ]);
-                                    let rscale = if num_segs_gt_1 {
+                                    let (sm4, se4) = if num_segs_gt_1 {
                                         let sm = i32x4::from([
                                             i32::from(sr8[0]),
                                             i32::from(sr8[2]),
@@ -6481,11 +6487,9 @@ fn decompress_transform_scales_var<'a, W: TrackWriter>(
                                             i32::from(sr8[7]),
                                         ])
                                         .round_float();
-                                        let c255 = cext * f32x4::splat(INV_255);
-                                        rmin = (sm * c255) + rmin;
-                                        se * (c255 * inv_m4)
+                                        (sm, se)
                                     } else {
-                                        cext * inv_m4
+                                        (f32x4::splat(0.0), f32x4::splat(0.0))
                                     };
                                     let q0 = i32x4::from([
                                         unpack_1lane_win_u64(w0, o0_0, nbs0[0]),
@@ -6494,6 +6498,11 @@ fn decompress_transform_scales_var<'a, W: TrackWriter>(
                                         unpack_1lane_win_u64(w0, o0_3, nbs0[3]),
                                     ])
                                     .round_float();
+                                    let v0 = if num_segs_gt_1 {
+                                        acl_dequant_seg_clip_f32x4(q0, inv_m4, sm4, se4, cext, cmin)
+                                    } else {
+                                        acl_dequant_clip_f32x4(q0, inv_m4, cext, cmin)
+                                    };
                                     let a4 = if is_pt {
                                         f32x4::from([
                                             writer
@@ -6512,8 +6521,8 @@ fn decompress_transform_scales_var<'a, W: TrackWriter>(
                                     } else {
                                         f32x4::splat(base_alpha)
                                     };
-                                    let qb = if same_ctx || (!is_pt && base_alpha <= 0.0) {
-                                        q0
+                                    let v_out = if same_ctx || (!is_pt && base_alpha <= 0.0) {
+                                        v0
                                     } else {
                                         let o1_0 = s_bit1;
                                         let o1_1 = o1_0 + usize::from(nbs0[0]);
@@ -6526,9 +6535,16 @@ fn decompress_transform_scales_var<'a, W: TrackWriter>(
                                             unpack_1lane_win_u64(w1, o1_3, nbs0[3]),
                                         ])
                                         .round_float();
-                                        ((q1 - q0) * a4) + q0
+                                        let v1 = if num_segs_gt_1 {
+                                            acl_dequant_seg_clip_f32x4(
+                                                q1, inv_m4, sm4, se4, cext, cmin,
+                                            )
+                                        } else {
+                                            acl_dequant_clip_f32x4(q1, inv_m4, cext, cmin)
+                                        };
+                                        rtm_lerp_f32x4(v0, v1, a4)
                                     };
-                                    let vals = ((qb * rscale) + rmin).to_array();
+                                    let vals = v_out.to_array();
                                     if anim_bones[3] == anim_bones[0] + 3 {
                                         writer.write_scales_4_scalar(anim_bones[0], vals);
                                     } else {
@@ -7760,7 +7776,7 @@ fn decompress_transform_fallback<'a, W: TrackWriter>(
                                 read_raw_f32_be(f1_ctx.anim_stream, t_bit1 + 32)?,
                                 read_raw_f32_be(f1_ctx.anim_stream, t_bit1 + 64)?,
                             );
-                            (v0 * (1.0 - eff_alpha)) + (v1 * eff_alpha)
+                            rtm_lerp_vec3(v0, v1, eff_alpha)
                         };
                         writer.write_translation(bone_u32, ensure_finite_vec3(tr)?);
                     }
@@ -7878,7 +7894,7 @@ fn decompress_transform_fallback<'a, W: TrackWriter>(
                                         s_sr_base1,
                                         num_segs_gt_1,
                                     )?;
-                                    (v0 * (1.0 - eff_alpha)) + (v1 * eff_alpha)
+                                    rtm_lerp_vec3(v0, v1, eff_alpha)
                                 }
                             } else {
                                 decode_single_var_vec3_lerp(
@@ -7925,7 +7941,7 @@ fn decompress_transform_fallback<'a, W: TrackWriter>(
                                         read_raw_f32_be(f1_ctx.anim_stream, s_bit1 + 64)?,
                                     )
                                 };
-                                (v0 * (1.0 - eff_alpha)) + (v1 * eff_alpha)
+                                rtm_lerp_vec3(v0, v1, eff_alpha)
                             };
                             writer.write_scale(bone_u32, ensure_finite_vec3(sc)?);
                         }
@@ -8634,6 +8650,54 @@ const K_BR_NUM_BITS_32: [u8; 32] = [
 const INV_255: f32 = 1.0_f32 / 255.0_f32;
 const INV_65535: f32 = 1.0_f32 / 65535.0_f32;
 
+/// Exact IEEE-754 order matching `rtm::vector_lerp(v0, v1, alpha)` (`-ffp-contract=off`):
+/// `(v1 * alpha) + (v0 - (v0 * alpha))`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn rtm_lerp_f32x4(v0: f32x4, v1: f32x4, alpha: f32x4) -> f32x4 {
+    (v1 * alpha) + (v0 - (v0 * alpha))
+}
+
+/// Exact IEEE-754 order matching `rtm::scalar_lerp(v0, v1, alpha)` (`-ffp-contract=off`):
+/// `(v1 * alpha) + (v0 - (v0 * alpha))`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn rtm_lerp_f32(v0: f32, v1: f32, alpha: f32) -> f32 {
+    (v1 * alpha) + (v0 - (v0 * alpha))
+}
+
+/// Exact IEEE-754 order matching `rtm::vector_lerp(v0, v1, alpha)` for `Vec3`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn rtm_lerp_vec3(v0: Vec3, v1: Vec3, alpha: f32) -> Vec3 {
+    (v1 * alpha) + (v0 - (v0 * alpha))
+}
+
+/// Exact IEEE-754 order matching ACL `unpack` -> `remap_clip_range`:
+/// `((q * inv_m) * clip_ext) + clip_min`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn acl_dequant_clip_f32x4(q: f32x4, inv_m: f32x4, clip_ext: f32x4, clip_min: f32x4) -> f32x4 {
+    ((q * inv_m) * clip_ext) + clip_min
+}
+
+/// Exact IEEE-754 order matching ACL `unpack` -> `remap_segment_range` -> `remap_clip_range`:
+/// `((((q * inv_m) * (se * INV_255)) + (sm * INV_255)) * clip_ext) + clip_min`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn acl_dequant_seg_clip_f32x4(
+    q: f32x4,
+    inv_m: f32x4,
+    sm: f32x4,
+    se: f32x4,
+    clip_ext: f32x4,
+    clip_min: f32x4,
+) -> f32x4 {
+    let inv255 = f32x4::splat(INV_255);
+    let seg = ((q * inv_m) * (se * inv255)) + (sm * inv255);
+    (seg * clip_ext) + clip_min
+}
+
 const K_INV_MAX_VAL: [f32; 32] = [
     0.0,
     1.0,
@@ -8684,11 +8748,11 @@ pub(crate) fn nlerp_shortest_det(q0: Quat, q1: Quat, alpha: f32) -> Quat {
     let pp = p + p.yxwz();
     let dot4 = pp + pp.zwxy();
     let sv1 = Vec4::select(dot4.cmplt(Vec4::ZERO), -g1, g1);
-    let b = (g0 * (1.0_f32 - alpha)) + (sv1 * alpha);
+    let b = (sv1 * alpha) + (g0 - (g0 * alpha));
     let b2 = b * b;
     let bp = b2 + b2.yxwz();
     let len4: Vec4 = bytemuck::cast(bytemuck::cast::<Vec4, f32x4>(bp + bp.zwxy()).sqrt());
-    Quat::from_vec4(b * (1.0_f32 / len4.x))
+    Quat::from_vec4(b / len4)
 }
 
 #[inline(always)]
@@ -9600,45 +9664,43 @@ fn decode_rot_4_soa_alphas(
         K_INV_MAX_VAL[usize::from(nbs0[2] & 0x1F)],
         K_INV_MAX_VAL[usize::from(nbs0[3] & 0x1F)],
     ]);
-    let inv255 = f32x4::splat(INV_255);
     let has_z0 =
         num_segs_gt_1 && ((nbs0[0] == 0) || (nbs0[1] == 0) || (nbs0[2] == 0) || (nbs0[3] == 0));
     let mut const0_xyz = (f32x4::splat(0.0), f32x4::splat(0.0), f32x4::splat(0.0));
     let mut zmask0 = f32x4::splat(0.0);
 
-    let (rmin_x, rmin_y, rmin_z, rscale0_x, rscale0_y, rscale0_z) = if num_segs_gt_1 {
+    let (seg0_sm_x, seg0_sm_y, seg0_sm_z, seg0_se_x, seg0_se_y, seg0_se_z) = if num_segs_gt_1 {
         let sbase0 = f0_range_ptr + group_idx * 24;
         let sb: &[u8; 24] = data.get(sbase0..sbase0 + 24)?.try_into().ok()?;
         if has_z0 {
             zmask0 = zero_nb_mask(nbs0);
             const0_xyz = rot_seg_const16_4_soa(sb, cext_x, cext_y, cext_z, cmin_x, cmin_y, cmin_z);
         }
-        let (sm_x, sm_y, sm_z, se_x, se_y, se_z) = unpack_rot_seg_range_24_soa(sb);
-        let cx255 = cext_x * inv255;
-        let cy255 = cext_y * inv255;
-        let cz255 = cext_z * inv255;
-        (
-            (sm_x * cx255) + cmin_x,
-            (sm_y * cy255) + cmin_y,
-            (sm_z * cz255) + cmin_z,
-            se_x * (cx255 * inv_max0),
-            se_y * (cy255 * inv_max0),
-            se_z * (cz255 * inv_max0),
-        )
+        unpack_rot_seg_range_24_soa(sb)
     } else {
         (
-            cmin_x,
-            cmin_y,
-            cmin_z,
-            cext_x * inv_max0,
-            cext_y * inv_max0,
-            cext_z * inv_max0,
+            f32x4::splat(0.0),
+            f32x4::splat(0.0),
+            f32x4::splat(0.0),
+            f32x4::splat(0.0),
+            f32x4::splat(0.0),
+            f32x4::splat(0.0),
         )
     };
 
-    let mut k0_x = (q0_fx * rscale0_x) + rmin_x;
-    let mut k0_y = (q0_fy * rscale0_y) + rmin_y;
-    let mut k0_z = (q0_fz * rscale0_z) + rmin_z;
+    let (mut k0_x, mut k0_y, mut k0_z) = if num_segs_gt_1 {
+        (
+            acl_dequant_seg_clip_f32x4(q0_fx, inv_max0, seg0_sm_x, seg0_se_x, cext_x, cmin_x),
+            acl_dequant_seg_clip_f32x4(q0_fy, inv_max0, seg0_sm_y, seg0_se_y, cext_y, cmin_y),
+            acl_dequant_seg_clip_f32x4(q0_fz, inv_max0, seg0_sm_z, seg0_se_z, cext_z, cmin_z),
+        )
+    } else {
+        (
+            acl_dequant_clip_f32x4(q0_fx, inv_max0, cext_x, cmin_x),
+            acl_dequant_clip_f32x4(q0_fy, inv_max0, cext_y, cmin_y),
+            acl_dequant_clip_f32x4(q0_fz, inv_max0, cext_z, cmin_z),
+        )
+    };
     if has_z0 {
         k0_x = zmask0.select(const0_xyz.0, k0_x);
         k0_y = zmask0.select(const0_xyz.1, k0_y);
@@ -9712,9 +9774,19 @@ fn decode_rot_4_soa_alphas(
     let [q1_fx, q1_fy, q1_fz, _] = transpose_f32x4(q1_0, q1_1, q1_2, q1_3);
 
     let (k1_x, k1_y, k1_z) = if same_seg {
-        let mut kx = (q1_fx * rscale0_x) + rmin_x;
-        let mut ky = (q1_fy * rscale0_y) + rmin_y;
-        let mut kz = (q1_fz * rscale0_z) + rmin_z;
+        let (mut kx, mut ky, mut kz) = if num_segs_gt_1 {
+            (
+                acl_dequant_seg_clip_f32x4(q1_fx, inv_max0, seg0_sm_x, seg0_se_x, cext_x, cmin_x),
+                acl_dequant_seg_clip_f32x4(q1_fy, inv_max0, seg0_sm_y, seg0_se_y, cext_y, cmin_y),
+                acl_dequant_seg_clip_f32x4(q1_fz, inv_max0, seg0_sm_z, seg0_se_z, cext_z, cmin_z),
+            )
+        } else {
+            (
+                acl_dequant_clip_f32x4(q1_fx, inv_max0, cext_x, cmin_x),
+                acl_dequant_clip_f32x4(q1_fy, inv_max0, cext_y, cmin_y),
+                acl_dequant_clip_f32x4(q1_fz, inv_max0, cext_z, cmin_z),
+            )
+        };
         if has_z0 {
             kx = zmask0.select(const0_xyz.0, kx);
             ky = zmask0.select(const0_xyz.1, ky);
@@ -9732,18 +9804,9 @@ fn decode_rot_4_soa_alphas(
             let sbase1 = f1_range_ptr + group_idx * 24;
             let sb: &[u8; 24] = data.get(sbase1..sbase1 + 24)?.try_into().ok()?;
             let (sm_x, sm_y, sm_z, se_x, se_y, se_z) = unpack_rot_seg_range_24_soa(sb);
-            let cx255 = cext_x * inv255;
-            let cy255 = cext_y * inv255;
-            let cz255 = cext_z * inv255;
-            let mx1 = (sm_x * cx255) + cmin_x;
-            let my1 = (sm_y * cy255) + cmin_y;
-            let mz1 = (sm_z * cz255) + cmin_z;
-            let sx1 = se_x * (cx255 * inv_max1);
-            let sy1 = se_y * (cy255 * inv_max1);
-            let sz1 = se_z * (cz255 * inv_max1);
-            let mut kx = (q1_fx * sx1) + mx1;
-            let mut ky = (q1_fy * sy1) + my1;
-            let mut kz = (q1_fz * sz1) + mz1;
+            let mut kx = acl_dequant_seg_clip_f32x4(q1_fx, inv_max1, sm_x, se_x, cext_x, cmin_x);
+            let mut ky = acl_dequant_seg_clip_f32x4(q1_fy, inv_max1, sm_y, se_y, cext_y, cmin_y);
+            let mut kz = acl_dequant_seg_clip_f32x4(q1_fz, inv_max1, sm_z, se_z, cext_z, cmin_z);
             let has_z1 = (nbs1[0] == 0) || (nbs1[1] == 0) || (nbs1[2] == 0) || (nbs1[3] == 0);
             if has_z1 {
                 let zmask1 = zero_nb_mask(nbs1);
@@ -9756,9 +9819,9 @@ fn decode_rot_4_soa_alphas(
             (kx, ky, kz)
         } else {
             (
-                (q1_fx * (cext_x * inv_max1)) + cmin_x,
-                (q1_fy * (cext_y * inv_max1)) + cmin_y,
-                (q1_fz * (cext_z * inv_max1)) + cmin_z,
+                acl_dequant_clip_f32x4(q1_fx, inv_max1, cext_x, cmin_x),
+                acl_dequant_clip_f32x4(q1_fy, inv_max1, cext_y, cmin_y),
+                acl_dequant_clip_f32x4(q1_fz, inv_max1, cext_z, cmin_z),
             )
         }
     };
@@ -9797,18 +9860,17 @@ fn decode_rot_4_soa_alphas(
     } else {
         f32x4::splat(eff_alpha)
     };
-    let oma = one - a;
-    let bx = (rx0 * oma) + (srx1 * a);
-    let by = (ry0 * oma) + (sry1 * a);
-    let bz = (rz0 * oma) + (srz1 * a);
-    let bw = (rw0 * oma) + (srw1 * a);
+    let bx = rtm_lerp_f32x4(rx0, srx1, a);
+    let by = rtm_lerp_f32x4(ry0, sry1, a);
+    let bz = rtm_lerp_f32x4(rz0, srz1, a);
+    let bw = rtm_lerp_f32x4(rw0, srw1, a);
 
     let len_sq = ((bx * bx) + (by * by)) + ((bz * bz) + (bw * bw));
-    let inv_len = one / len_sq.sqrt();
-    let mut ox = bx * inv_len;
-    let mut oy = by * inv_len;
-    let mut oz = bz * inv_len;
-    let mut ow = bw * inv_len;
+    let len = len_sq.sqrt();
+    let mut ox = bx / len;
+    let mut oy = by / len;
+    let mut oz = bz / len;
+    let mut ow = bw / len;
     if per_track_alphas {
         let z_mask = a.simd_le(zero);
         ox = z_mask.select(rx0, ox);
@@ -10030,23 +10092,16 @@ fn decode_trans_4_simd_alphas(
             unpack_3lane_simd_i32x4(f0_anim, o0_3, nbs0[3])?,
         ]
     };
-    let inv255 = f32x4::splat(INV_255);
     let mut out = [f32x4::splat(0.0); 4];
 
     if same_ctx || all_zero_alpha || same_seg {
-        let q_vecs: [f32x4; 4] = if same_ctx || all_zero_alpha {
-            [
-                i0[0].round_float(),
-                i0[1].round_float(),
-                i0[2].round_float(),
-                i0[3].round_float(),
-            ]
-        } else {
+        let do_interp = !(same_ctx || all_zero_alpha);
+        let i1 = if do_interp {
             let o1_0 = t_bit1;
             let o1_1 = o1_0 + d0_1;
             let o1_2 = o1_0 + d0_2;
             let o1_3 = o1_0 + d0_3;
-            let i1 = if let Some(w1) = f1_anim.get(..(o1_3 >> 3) + 16) {
+            if let Some(w1) = f1_anim.get(..(o1_3 >> 3) + 16) {
                 [
                     unpack_3lane_win_i32x4(w1, o1_0, nbs0[0]),
                     unpack_3lane_win_i32x4(w1, o1_1, nbs0[1]),
@@ -10060,55 +10115,65 @@ fn decode_trans_4_simd_alphas(
                     unpack_3lane_simd_i32x4(f1_anim, o1_2, nbs0[2])?,
                     unpack_3lane_simd_i32x4(f1_anim, o1_3, nbs0[3])?,
                 ]
-            };
-            if per_track_alphas {
-                [
-                    ((i1[0] - i0[0]).round_float() * f32x4::splat(alphas[0])) + i0[0].round_float(),
-                    ((i1[1] - i0[1]).round_float() * f32x4::splat(alphas[1])) + i0[1].round_float(),
-                    ((i1[2] - i0[2]).round_float() * f32x4::splat(alphas[2])) + i0[2].round_float(),
-                    ((i1[3] - i0[3]).round_float() * f32x4::splat(alphas[3])) + i0[3].round_float(),
-                ]
-            } else {
-                let a = f32x4::splat(eff_alpha);
-                [
-                    ((i1[0] - i0[0]).round_float() * a) + i0[0].round_float(),
-                    ((i1[1] - i0[1]).round_float() * a) + i0[1].round_float(),
-                    ((i1[2] - i0[2]).round_float() * a) + i0[2].round_float(),
-                    ((i1[3] - i0[3]).round_float() * a) + i0[3].round_float(),
-                ]
             }
+        } else {
+            i0
         };
+        let a_splat = f32x4::splat(eff_alpha);
 
         if num_segs_gt_1 {
             let sbase0 = f0_range_ptr + rot_sr_bytes + at_idx * 6;
             let sb: &[u8; 24] = data.get(sbase0..sbase0 + 24)?.try_into().ok()?;
             let (sm, se) = unpack_trans_seg_range_24_aos_raw(sb);
-            if (nbs0[0] != 0) & (nbs0[1] != 0) & (nbs0[2] != 0) & (nbs0[3] != 0) {
-                for k in 0..4 {
-                    let c255 = ce[k] * inv255;
-                    let rmin = (sm[k] * c255) + cm[k];
-                    let rscale =
-                        se[k] * (c255 * f32x4::splat(K_INV_MAX_VAL[usize::from(nbs0[k] & 0x1F)]));
-                    out[k] = (q_vecs[k] * rscale) + rmin;
-                }
-            } else {
-                for k in 0..4 {
-                    if nbs0[k] == 0 {
-                        let sr6 = &wide::bytemuck::cast_ref::<[u8; 24], [[u8; 6]; 4]>(sb)[k];
-                        out[k] = (aos_const16_norm(sr6) * ce[k]) + cm[k];
+            for k in 0..4 {
+                if nbs0[k] == 0 {
+                    let sr6 = &wide::bytemuck::cast_ref::<[u8; 24], [[u8; 6]; 4]>(sb)[k];
+                    out[k] = (aos_const16_norm(sr6) * ce[k]) + cm[k];
+                } else {
+                    let inv_m = f32x4::splat(K_INV_MAX_VAL[usize::from(nbs0[k] & 0x1F)]);
+                    let v0 = acl_dequant_seg_clip_f32x4(
+                        i0[k].round_float(),
+                        inv_m,
+                        sm[k],
+                        se[k],
+                        ce[k],
+                        cm[k],
+                    );
+                    out[k] = if !do_interp || (per_track_alphas && alphas[k] <= 0.0) {
+                        v0
                     } else {
-                        let c255 = ce[k] * inv255;
-                        let rmin = (sm[k] * c255) + cm[k];
-                        let rscale = se[k]
-                            * (c255 * f32x4::splat(K_INV_MAX_VAL[usize::from(nbs0[k] & 0x1F)]));
-                        out[k] = (q_vecs[k] * rscale) + rmin;
-                    }
+                        let v1 = acl_dequant_seg_clip_f32x4(
+                            i1[k].round_float(),
+                            inv_m,
+                            sm[k],
+                            se[k],
+                            ce[k],
+                            cm[k],
+                        );
+                        let ak = if per_track_alphas {
+                            f32x4::splat(alphas[k])
+                        } else {
+                            a_splat
+                        };
+                        rtm_lerp_f32x4(v0, v1, ak)
+                    };
                 }
             }
         } else {
             for k in 0..4 {
-                let rscale = ce[k] * f32x4::splat(K_INV_MAX_VAL[usize::from(nbs0[k] & 0x1F)]);
-                out[k] = (q_vecs[k] * rscale) + cm[k];
+                let inv_m = f32x4::splat(K_INV_MAX_VAL[usize::from(nbs0[k] & 0x1F)]);
+                let v0 = acl_dequant_clip_f32x4(i0[k].round_float(), inv_m, ce[k], cm[k]);
+                out[k] = if !do_interp || (per_track_alphas && alphas[k] <= 0.0) {
+                    v0
+                } else {
+                    let v1 = acl_dequant_clip_f32x4(i1[k].round_float(), inv_m, ce[k], cm[k]);
+                    let ak = if per_track_alphas {
+                        f32x4::splat(alphas[k])
+                    } else {
+                        a_splat
+                    };
+                    rtm_lerp_f32x4(v0, v1, ak)
+                };
             }
         }
     } else {
@@ -10131,24 +10196,35 @@ fn decode_trans_4_simd_alphas(
             let (sm0, se0) = unpack_trans_seg_range_24_aos_raw(sb0);
             let (sm1, se1) = unpack_trans_seg_range_24_aos_raw(sb1);
             for k in 0..4 {
-                let c255 = ce[k] * inv255;
                 let v0 = if nbs0[k] == 0 {
                     (aos_const16_norm(&wide::bytemuck::cast_ref::<[u8; 24], [[u8; 6]; 4]>(sb0)[k])
                         * ce[k])
                         + cm[k]
                 } else {
-                    let rscale0 =
-                        se0[k] * (c255 * f32x4::splat(K_INV_MAX_VAL[usize::from(nbs0[k] & 0x1F)]));
-                    (i0[k].round_float() * rscale0) + ((sm0[k] * c255) + cm[k])
+                    let inv_m0 = f32x4::splat(K_INV_MAX_VAL[usize::from(nbs0[k] & 0x1F)]);
+                    acl_dequant_seg_clip_f32x4(
+                        i0[k].round_float(),
+                        inv_m0,
+                        sm0[k],
+                        se0[k],
+                        ce[k],
+                        cm[k],
+                    )
                 };
                 let v1 = if nbs1[k] == 0 {
                     (aos_const16_norm(&wide::bytemuck::cast_ref::<[u8; 24], [[u8; 6]; 4]>(sb1)[k])
                         * ce[k])
                         + cm[k]
                 } else {
-                    let rscale1 =
-                        se1[k] * (c255 * f32x4::splat(K_INV_MAX_VAL[usize::from(nbs1[k] & 0x1F)]));
-                    (i1[k].round_float() * rscale1) + ((sm1[k] * c255) + cm[k])
+                    let inv_m1 = f32x4::splat(K_INV_MAX_VAL[usize::from(nbs1[k] & 0x1F)]);
+                    acl_dequant_seg_clip_f32x4(
+                        i1[k].round_float(),
+                        inv_m1,
+                        sm1[k],
+                        se1[k],
+                        ce[k],
+                        cm[k],
+                    )
                 };
                 let ak = if per_track_alphas {
                     f32x4::splat(alphas[k])
@@ -10158,15 +10234,15 @@ fn decode_trans_4_simd_alphas(
                 out[k] = if per_track_alphas && alphas[k] <= 0.0 {
                     v0
                 } else {
-                    ((v1 - v0) * ak) + v0
+                    rtm_lerp_f32x4(v0, v1, ak)
                 };
             }
         } else {
             for k in 0..4 {
                 let inv_m0 = f32x4::splat(K_INV_MAX_VAL[usize::from(nbs0[k] & 0x1F)]);
                 let inv_m1 = f32x4::splat(K_INV_MAX_VAL[usize::from(nbs1[k] & 0x1F)]);
-                let v0 = ((i0[k].round_float() * inv_m0) * ce[k]) + cm[k];
-                let v1 = ((i1[k].round_float() * inv_m1) * ce[k]) + cm[k];
+                let v0 = acl_dequant_clip_f32x4(i0[k].round_float(), inv_m0, ce[k], cm[k]);
+                let v1 = acl_dequant_clip_f32x4(i1[k].round_float(), inv_m1, ce[k], cm[k]);
                 let ak = if per_track_alphas {
                     f32x4::splat(alphas[k])
                 } else {
@@ -10175,7 +10251,7 @@ fn decode_trans_4_simd_alphas(
                 out[k] = if per_track_alphas && alphas[k] <= 0.0 {
                     v0
                 } else {
-                    ((v1 - v0) * ak) + v0
+                    rtm_lerp_f32x4(v0, v1, ak)
                 };
             }
         }
@@ -10220,7 +10296,6 @@ fn unpack_variable_3lane_vec(
     ce: f32x4,
     seg_range: Option<[u8; 6]>,
 ) -> Result<f32x4, GidgeeError> {
-    let inv255 = f32x4::splat(INV_255);
     if nb == 0 {
         if let Some(sr) = seg_range {
             let norm = aos_const16_norm(&sr);
@@ -10240,12 +10315,11 @@ fn unpack_variable_3lane_vec(
         .ok_or(GidgeeError::CorruptedHeader("animated 3-lane truncated"))?;
     let inv_m = f32x4::splat(K_INV_MAX_VAL[usize::from(nb & 0x1F)]);
     if let Some(sr) = seg_range {
-        let c255 = ce * inv255;
         let sm = u32x4_to_f32x4(u32::from(sr[0]), u32::from(sr[1]), u32::from(sr[2]), 0);
         let se = u32x4_to_f32x4(u32::from(sr[3]), u32::from(sr[4]), u32::from(sr[5]), 0);
-        Ok((qv * (se * (c255 * inv_m))) + ((sm * c255) + cm))
+        Ok(acl_dequant_seg_clip_f32x4(qv, inv_m, sm, se, ce, cm))
     } else {
-        Ok((qv * (ce * inv_m)) + cm)
+        Ok(acl_dequant_clip_f32x4(qv, inv_m, ce, cm))
     }
 }
 
@@ -10331,7 +10405,6 @@ fn decode_single_var_rot_lerp_inline(
     let (cmin, cext) = read_clip_rot_range(data, clip_range_off, ar_idx, num_anim_r)?;
     let cm = f32x4::from_array([cmin[0], cmin[1], cmin[2], 0.0]);
     let ce = f32x4::from_array([cext[0], cext[1], cext[2], 0.0]);
-    let inv255 = f32x4::splat(INV_255);
 
     if nb0 == 0 && (same_ctx || eff_alpha <= 0.0 || (same_seg && comp1 == comp0)) {
         let kv = if num_segs_gt_1 {
@@ -10361,7 +10434,7 @@ fn decode_single_var_rot_lerp_inline(
             unpack_3lane_simd_f32x4(f1_anim, r_bit1, nb0),
         ) {
             let inv_m = f32x4::splat(K_INV_MAX_VAL[usize::from(nb0 & 0x1F)]);
-            let (rmin, rscale) = if num_segs_gt_1 {
+            let (kv0, kv1) = if num_segs_gt_1 {
                 let blk_off = f0_range_ptr + (ar_idx >> 2) * 24;
                 let rlane = ar_idx & 3;
                 let blk = data
@@ -10379,13 +10452,16 @@ fn decode_single_var_rot_lerp_inline(
                     u32::from(blk[rlane + 20]),
                     0,
                 );
-                let c255 = ce * inv255;
-                ((sm * c255) + cm, se * (c255 * inv_m))
+                (
+                    acl_dequant_seg_clip_f32x4(q0, inv_m, sm, se, ce, cm),
+                    acl_dequant_seg_clip_f32x4(q1, inv_m, sm, se, ce, cm),
+                )
             } else {
-                (cm, ce * inv_m)
+                (
+                    acl_dequant_clip_f32x4(q0, inv_m, ce, cm),
+                    acl_dequant_clip_f32x4(q1, inv_m, ce, cm),
+                )
             };
-            let kv0 = (q0 * rscale) + rmin;
-            let kv1 = (q1 * rscale) + rmin;
             let k0 = kv0.to_array();
             let k1 = kv1.to_array();
             let k0_2 = (kv0 * kv0).to_array();
@@ -10562,7 +10638,7 @@ fn decode_single_var_vec3_lerp_f32x4(
         }
         let v1 = read_raw_vec3_be_f32x4_opt(f1_anim, bit1)
             .ok_or(GidgeeError::CorruptedHeader("raw vec3 truncated"))?;
-        return Ok((v0 * f32x4::splat(1.0 - eff_alpha)) + (v1 * f32x4::splat(eff_alpha)));
+        return Ok(rtm_lerp_f32x4(v0, v1, f32x4::splat(eff_alpha)));
     }
     let cr_off = clip_base + idx * 24;
     let (cm, ce) = read_scalar_range_const::<3>(
@@ -10591,18 +10667,22 @@ fn decode_single_var_vec3_lerp_f32x4(
             unpack_3lane_simd_i32x4(f1_anim, bit1, nb0),
         ) {
             let inv_m = f32x4::splat(K_INV_MAX_VAL[usize::from(nb0 & 0x1F)]);
-            let (rmin, rscale) = if let Some(sr) = sr0 {
-                let c255 = ce * f32x4::splat(INV_255);
+            let (v0, v1) = if let Some(sr) = sr0 {
                 let sm = i32x4::from([i32::from(sr[0]), i32::from(sr[1]), i32::from(sr[2]), 0])
                     .round_float();
                 let se = i32x4::from([i32::from(sr[3]), i32::from(sr[4]), i32::from(sr[5]), 0])
                     .round_float();
-                ((sm * c255) + cm, se * (c255 * inv_m))
+                (
+                    acl_dequant_seg_clip_f32x4(i0.round_float(), inv_m, sm, se, ce, cm),
+                    acl_dequant_seg_clip_f32x4(i1.round_float(), inv_m, sm, se, ce, cm),
+                )
             } else {
-                (cm, ce * inv_m)
+                (
+                    acl_dequant_clip_f32x4(i0.round_float(), inv_m, ce, cm),
+                    acl_dequant_clip_f32x4(i1.round_float(), inv_m, ce, cm),
+                )
             };
-            let q_blend = ((i1 - i0).round_float() * f32x4::splat(eff_alpha)) + i0.round_float();
-            return Ok((q_blend * rscale) + rmin);
+            return Ok(rtm_lerp_f32x4(v0, v1, f32x4::splat(eff_alpha)));
         }
     }
 
@@ -10621,7 +10701,7 @@ fn decode_single_var_vec3_lerp_f32x4(
             None
         };
         let v1 = unpack_variable_3lane_vec(f1_anim, bit1, nb1, cm, ce, sr1)?;
-        ((v1 - v0) * f32x4::splat(eff_alpha)) + v0
+        rtm_lerp_f32x4(v0, v1, f32x4::splat(eff_alpha))
     };
     Ok(vf)
 }
@@ -11001,16 +11081,15 @@ fn decode_trans_4_with_raw(
             [v0_0, v0_1, v0_2, v0_3]
         } else {
             let a = f32x4::splat(eff_alpha);
-            let oma = f32x4::splat(1.0 - eff_alpha);
             let v1_0 = read_raw_vec3_be_f32x4_opt(f1_anim, t_bit1)?;
             let v1_1 = read_raw_vec3_be_f32x4_opt(f1_anim, t_bit1 + 96)?;
             let v1_2 = read_raw_vec3_be_f32x4_opt(f1_anim, t_bit1 + 192)?;
             let v1_3 = read_raw_vec3_be_f32x4_opt(f1_anim, t_bit1 + 288)?;
             [
-                (v0_0 * oma) + (v1_0 * a),
-                (v0_1 * oma) + (v1_1 * a),
-                (v0_2 * oma) + (v1_2 * a),
-                (v0_3 * oma) + (v1_3 * a),
+                rtm_lerp_f32x4(v0_0, v1_0, a),
+                rtm_lerp_f32x4(v0_1, v1_1, a),
+                rtm_lerp_f32x4(v0_2, v1_2, a),
+                rtm_lerp_f32x4(v0_3, v1_3, a),
             ]
         };
         if !(eff_alpha.is_finite()
@@ -11038,7 +11117,6 @@ fn decode_trans_4_with_raw(
     {
         let same_f = same_ctx || eff_alpha <= 0.0;
         let a = f32x4::splat(eff_alpha);
-        let oma = f32x4::splat(1.0 - eff_alpha);
         let mut b0 = t_bit0;
         let mut b1 = t_bit1;
         let mut out = [glam::Vec3A::ZERO; 4];
@@ -11051,7 +11129,7 @@ fn decode_trans_4_with_raw(
                 } else {
                     let v1 = read_raw_vec3_be_f32x4_opt(f1_anim, b1)?;
                     b1 += 96;
-                    (v0 * oma) + (v1 * a)
+                    rtm_lerp_f32x4(v0, v1, a)
                 }
             } else {
                 let (cm, ce) =
@@ -11190,7 +11268,6 @@ fn decompress_transform_raw_full<'a, W: TrackWriter>(
     let anim0 = f0_ctx.anim_stream;
     let anim1 = f1_ctx.anim_stream;
     let alpha_v = f32x4::splat(base_alpha);
-    let oma_v = f32x4::splat(1.0 - base_alpha);
 
     if !skip_all_r {
         let rot_words = data
@@ -11343,7 +11420,7 @@ fn decompress_transform_raw_full<'a, W: TrackWriter>(
                     } else {
                         let v1 = read_raw_vec3_be_aligned_f32x4(anim1, t_byte1)
                             .ok_or(GidgeeError::CorruptedHeader("raw trans truncated"))?;
-                        (v0 * oma_v) + (v1 * alpha_v)
+                        rtm_lerp_f32x4(v0, v1, alpha_v)
                     };
                     if !f32x4_all_finite(vf) {
                         return Err(GidgeeError::CorruptedHeader("non-finite raw trans"));
@@ -11425,7 +11502,7 @@ fn decompress_transform_raw_full<'a, W: TrackWriter>(
                     } else {
                         let v1 = read_raw_vec3_be_aligned_f32x4(anim1, s_byte1)
                             .ok_or(GidgeeError::CorruptedHeader("raw scale truncated"))?;
-                        (v0 * oma_v) + (v1 * alpha_v)
+                        rtm_lerp_f32x4(v0, v1, alpha_v)
                     };
                     if !f32x4_all_finite(vf) {
                         return Err(GidgeeError::CorruptedHeader("non-finite raw scale"));

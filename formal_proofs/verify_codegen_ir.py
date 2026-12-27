@@ -374,6 +374,7 @@ def main() -> int:
     ap.add_argument("--skip-bit-parity", action="store_true")
     ap.add_argument("--extra-ffi", action="append", default=[])
     ap.add_argument("--only-extra-ffi", action="store_true")
+    ap.add_argument("--only-bit-parity", action="store_true")
     ap.add_argument("--strict-ci", action="store_true")
     args = ap.parse_args()
 
@@ -381,6 +382,9 @@ def main() -> int:
     target_dir = args.target_dir if args.target_dir is not None else pathlib.Path(os.environ.get("CARGO_TARGET_DIR", str(ws_root / "target")))
     prefixes = ("gd_",)
     errs = 0
+
+    if args.only_bit_parity:
+        return 0 if check_cross_arch_bit_parity(ws_root, args.strict_ci) == 0 else 1
 
     if args.extra_ffi:
         objdump_cmd = find_objdump(None)

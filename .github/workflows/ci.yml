@@ -173,7 +173,10 @@ jobs:
           token: ${{ secrets.MULGA_READ_TOKEN || github.token }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc, x86_64-pc-windows-gnu
+          targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc, x86_64-pc-windows-gnu, wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Windows MSVC Rust Suites (no_std, std, FFI & WASM unit tests)
         working-directory: gidgee
         run: |
@@ -191,6 +194,10 @@ jobs:
           python3 formal_proofs/verify_codegen_ir.py --only-extra-ffi \
             --extra-ffi win-x64-msvc=target/x86_64-pc-windows-msvc/release/gidgee_ffi.lib \
             --extra-ffi win-arm64-msvc=target/aarch64-pc-windows-msvc/release/gidgee_ffi.lib
+      - name: Windows x64 MSVC == WASM SIMD128 Equal-Bits Gate
+        working-directory: gidgee
+        shell: bash
+        run: python3 formal_proofs/verify_codegen_ir.py --workspace gidgee --only-bit-parity --strict-ci
       - name: Setup MSYS2 MinGW-w64 Toolchain
         uses: msys2/setup-msys2@v2
         with:
