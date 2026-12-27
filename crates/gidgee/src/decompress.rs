@@ -117,14 +117,14 @@ impl ScalarHeaderCache {
 
 #[inline]
 fn floats_all_safe_bounded(bytes: &[u8]) -> bool {
-    let mut chunks = bytes.chunks_exact(4);
-    for ch in &mut chunks {
-        let bits = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for &ch in chunks {
+        let bits = u32::from_le_bytes(ch);
         if (bits & 0x7F80_0000) >= 0x5E80_0000 {
             return false;
         }
     }
-    chunks.remainder().is_empty()
+    rem.is_empty()
 }
 
 #[inline]
@@ -442,8 +442,8 @@ impl<'a> CompressedTracksView<'a> {
                                     ..(clip_range_off64 + clip_r_len64) as usize,
                             )
                             .is_some_and(|b| {
-                                let mut blk96 = b.chunks_exact(96);
-                                for blk in &mut blk96 {
+                                let (blk96, rem) = b.as_chunks::<96>();
+                                for blk in blk96 {
                                     for off in (0..48).step_by(4) {
                                         let mn = f32::from_le_bytes([
                                             blk[off],
@@ -467,7 +467,7 @@ impl<'a> CompressedTracksView<'a> {
                                         }
                                     }
                                 }
-                                blk96.remainder().is_empty()
+                                rem.is_empty()
                             });
                     let trans_ranges_safe = slice
                         .get(clip_t_off64 as usize..(clip_t_off64 + clip_t_len64) as usize)
@@ -2534,7 +2534,7 @@ impl<'a> DecompressionContext<'a> {
             let mut bo0 = f0_base;
             for (i, (&mb, rchunk)) in meta_slice
                 .iter()
-                .zip(range_all.chunks_exact(24))
+                .zip(range_all.as_chunks::<24>().0)
                 .enumerate()
             {
                 let nb = K_BR_NUM_BITS_32[(mb & 0x1F) as usize];
@@ -2552,7 +2552,7 @@ impl<'a> DecompressionContext<'a> {
             let mut bo1 = f1_base;
             for (i, (&mb, rchunk)) in meta_slice
                 .iter()
-                .zip(range_all.chunks_exact(24))
+                .zip(range_all.as_chunks::<24>().0)
                 .enumerate()
             {
                 let nb = K_BR_NUM_BITS_32[(mb & 0x1F) as usize];
@@ -2605,9 +2605,9 @@ impl<'a> DecompressionContext<'a> {
         let mut bo0 = f0_base;
         let mut bo1 = f1_base;
         let mut i = 0_usize;
-        let mut m_chunks = meta_slice.chunks_exact(4);
-        let mut r_chunks = range_slice.chunks_exact(32);
-        for (mc, rc) in (&mut m_chunks).zip(&mut r_chunks) {
+        let (m_chunks, m_rem) = meta_slice.as_chunks::<4>();
+        let (r_chunks, r_rem) = range_slice.as_chunks::<32>();
+        for (mc, rc) in m_chunks.iter().zip(r_chunks) {
             let nb0 = K_BR_NUM_BITS_32[(mc[0] & 0x1F) as usize];
             let nb1 = K_BR_NUM_BITS_32[(mc[1] & 0x1F) as usize];
             let nb2 = K_BR_NUM_BITS_32[(mc[2] & 0x1F) as usize];
@@ -2655,11 +2655,7 @@ impl<'a> DecompressionContext<'a> {
             writer.write_float1_4(i as u32, out4.to_array());
             i += 4;
         }
-        for (&mb, rc8) in m_chunks
-            .remainder()
-            .iter()
-            .zip(r_chunks.remainder().chunks_exact(8))
-        {
+        for (&mb, rc8) in m_rem.iter().zip(r_rem.as_chunks::<8>().0) {
             let nb = K_BR_NUM_BITS_32[(mb & 0x1F) as usize];
             let mn = f32::from_le_bytes([rc8[0], rc8[1], rc8[2], rc8[3]]);
             let ex = f32::from_le_bytes([rc8[4], rc8[5], rc8[6], rc8[7]]);
@@ -8607,8 +8603,8 @@ fn count_sub_1_verified(
         }
         _ => {
             let mut acc = (w_last & prefix_mask & m32).count_ones();
-            for ch in sub[..full_words * 4].chunks_exact(4) {
-                acc += (u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) & m32).count_ones();
+            for &ch in sub[..full_words * 4].as_chunks::<4>().0 {
+                acc += (u32::from_le_bytes(ch) & m32).count_ones();
             }
             acc as usize
         }
@@ -8786,9 +8782,9 @@ fn transpose_f32x4(r0: f32x4, r1: f32x4, r2: f32x4, r3: f32x4) -> [f32x4; 4] {
 fn sum_fmt_bits1_block(block: &[u8]) -> (usize, u64) {
     let mut bad64 = 0_u64;
     let mut acc_pairs = 0_u64;
-    let mut chunks = block.chunks_exact(8);
-    for ch in &mut chunks {
-        let raw = u64::from_ne_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+    let (chunks, rem) = block.as_chunks::<8>();
+    for &ch in chunks {
+        let raw = u64::from_ne_bytes(ch);
         let w = raw & 0x1F1F_1F1F_1F1F_1F1F;
         let is_31 = (w.wrapping_add(0x0101_0101_0101_0101) >> 5) & 0x0101_0101_0101_0101;
         let ge_24 = (w >> 3) & (w >> 4) & 0x0101_0101_0101_0101;
@@ -8799,7 +8795,7 @@ fn sum_fmt_bits1_block(block: &[u8]) -> (usize, u64) {
     #[allow(clippy::cast_possible_truncation)]
     let mut bits = (acc_pairs.wrapping_mul(0x0001_0001_0001_0001) >> 48) as usize;
     let mut bad8 = 0_u8;
-    for &b in chunks.remainder() {
+    for &b in rem {
         let c = b & 0x1F;
         bad8 |= u8::from(c > 23 && c != 31);
         bits += usize::from(c + u8::from(c == 31));
@@ -8871,8 +8867,8 @@ fn sum_fmt_bits1_verified_in_data(data: &[u8], base: usize, len: usize) -> usize
     let rem = len & 7;
     let mut acc_pairs = 0_u64;
     if full_bytes > 0 {
-        for ch in data[base..base + full_bytes].chunks_exact(8) {
-            let raw = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        for &ch in data[base..base + full_bytes].as_chunks::<8>().0 {
+            let raw = u64::from_le_bytes(ch);
             let w = raw & 0x1F1F_1F1F_1F1F_1F1F;
             let is_31 = (w.wrapping_add(0x0101_0101_0101_0101) >> 5) & 0x0101_0101_0101_0101;
             let v = w + is_31;
@@ -8902,15 +8898,14 @@ fn sum_fmt_bits1_verified_in_data(data: &[u8], base: usize, len: usize) -> usize
 #[inline(always)]
 fn sum_fmt_bits1_verified(block: &[u8]) -> usize {
     let mut acc_pairs = 0_u64;
-    let mut chunks = block.chunks_exact(8);
-    for ch in &mut chunks {
-        let raw = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+    let (chunks, rem) = block.as_chunks::<8>();
+    for &ch in chunks {
+        let raw = u64::from_le_bytes(ch);
         let w = raw & 0x1F1F_1F1F_1F1F_1F1F;
         let is_31 = (w.wrapping_add(0x0101_0101_0101_0101) >> 5) & 0x0101_0101_0101_0101;
         let v = w + is_31;
         acc_pairs += (v & 0x00FF_00FF_00FF_00FF) + ((v >> 8) & 0x00FF_00FF_00FF_00FF);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = 0_u64;
         let mut off = 0_usize;
@@ -11075,8 +11070,8 @@ fn decompress_transform_raw_full<'a, W: TrackWriter>(
         let mut r_byte1 = f1_sb >> 3;
         let has_def_r = num_anim_r + num_const_r < num_tracks;
         let mut cr_idx = 0_usize;
-        for (w_i, rw_b) in rot_words.chunks_exact(4).enumerate() {
-            let rw = u32::from_le_bytes([rw_b[0], rw_b[1], rw_b[2], rw_b[3]]);
+        for (w_i, &rw_b) in rot_words.as_chunks::<4>().0.iter().enumerate() {
+            let rw = u32::from_le_bytes(rw_b);
             let base_b = w_i * 16;
             if has_def_r {
                 let rem = (num_tracks - base_b).min(16);
@@ -11158,8 +11153,8 @@ fn decompress_transform_raw_full<'a, W: TrackWriter>(
         let mut t_byte1 = (f1_sb + f1_ctx.rot_bits) >> 3;
         let has_def_t = num_anim_t + num_const_t < num_tracks;
         let mut ct_idx = 0_usize;
-        for (w_i, tw_b) in trans_words.chunks_exact(4).enumerate() {
-            let tw = u32::from_le_bytes([tw_b[0], tw_b[1], tw_b[2], tw_b[3]]);
+        for (w_i, &tw_b) in trans_words.as_chunks::<4>().0.iter().enumerate() {
+            let tw = u32::from_le_bytes(tw_b);
             let base_b = w_i * 16;
             if has_def_t {
                 let rem = (num_tracks - base_b).min(16);
@@ -11240,8 +11235,8 @@ fn decompress_transform_raw_full<'a, W: TrackWriter>(
         let mut s_byte1 = (f1_sb + f1_ctx.rot_bits + f1_ctx.trans_bits) >> 3;
         let has_def_s = num_anim_s + num_const_s < num_tracks;
         let mut cs_idx = 0_usize;
-        for (w_i, sw_b) in scale_words.chunks_exact(4).enumerate() {
-            let sw = u32::from_le_bytes([sw_b[0], sw_b[1], sw_b[2], sw_b[3]]);
+        for (w_i, &sw_b) in scale_words.as_chunks::<4>().0.iter().enumerate() {
+            let sw = u32::from_le_bytes(sw_b);
             let base_b = w_i * 16;
             if has_def_s {
                 let rem = (num_tracks - base_b).min(16);

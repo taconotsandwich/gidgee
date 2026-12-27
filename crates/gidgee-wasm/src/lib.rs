@@ -456,8 +456,8 @@ mod wasm_slice_and_miri_tests {
         let start = usize::from((backing.as_ptr() as usize).is_multiple_of(16));
         let sub_f32 = &mut backing[start..start + 60];
         assert!(!(sub_f32.as_ptr() as usize).is_multiple_of(16));
-        for pose in sub_f32.chunks_exact_mut(10) {
-            pose.copy_from_slice(&[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 1.0, 1.0, 1.0]);
+        for pose in sub_f32.as_chunks_mut::<10>().0 {
+            *pose = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 1.0, 1.0, 1.0];
         }
         let parents = [u32::MAX, 0_u32];
         let bin = compress_vqvf_wasm(sub_f32, &parents, 2, 3, 30.0, 5, 1.0e-4, false)
