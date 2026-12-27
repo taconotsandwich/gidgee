@@ -428,7 +428,7 @@ fn proof_acl_v22_wrap_optimized_duration_and_seek_safety() {
         panic!("valid wrapped clip");
     };
     assert!(view.is_wrap_optimized());
-    assert!(view.duration().to_bits() == 2.0_f32.to_bits());
+    assert_eq!(view.duration().to_bits(), 2.0_f32.to_bits());
 
     let mut ctx = DecompressionContext::new();
     ctx.initialize(view);
@@ -448,7 +448,7 @@ fn proof_acl_v22_wrap_optimized_duration_and_seek_safety() {
         assert!(ctx
             .decompress_scalar_track(0, &mut crate::decompress::SliceScalarWriter::new(&mut out))
             .is_ok());
-        assert!(out[0].to_bits() == 1.5_f32.to_bits());
+        assert_eq!(out[0].to_bits(), 1.5_f32.to_bits());
     }
     #[cfg(not(kani))]
     for pol in [
