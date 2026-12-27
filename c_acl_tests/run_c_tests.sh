@@ -41,7 +41,7 @@ ${CC_BIN} -std=c11 -O2 -Wall -Wextra -Werror ${EXTRA_CFLAGS:-} \
 if [[ "${COMPILE_ONLY:-0}" != "1" ]]; then ${RUNNER_CMD} "${BUILD_DIR}/test_pure_c_abi"; fi
 
 echo "[3/3] Compiling & running bidirectional C++17 upstream ACL v2.2.0 <-> gidgee parity suite..."
-${CXX_BIN} -std=c++17 -O2 -Wno-deprecated-declarations ${EXTRA_CXXFLAGS:-} \
+${CXX_BIN} -std=c++17 -O2 -ffp-contract=off -Wno-deprecated-declarations ${EXTRA_CXXFLAGS:-} \
     -DRTM_NO_INTRINSICS \
     -I"${FFI_INC}" \
     -I"${ACL_INC}" \
