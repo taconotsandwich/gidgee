@@ -28,7 +28,7 @@ RTM_INC="${RTM_INCLUDE_DIR:-${WS_ROOT}/../mulga/cpp_rtm_oracle/includes}"
 case "${TARGET_TRIPLE:-$(uname -s)}" in
     *android*) LINK_LIBS=(-lm -ldl) ;;
     *apple-darwin*|*apple-ios*|Darwin*) LINK_LIBS=(-lpthread -lm) ;;
-    *windows-gnu*|MINGW*|MSYS*|CYGWIN*) LINK_LIBS=(-lpthread -lm -lws2_32 -luserenv -lntdll -lbcrypt) ;;
+    *windows-gnu*|MINGW*|MSYS*|CYGWIN*) LINK_LIBS=(-lpthread -lm -lws2_32 -luserenv -lntdll -lbcrypt -lsynchronization) ;;
     *) LINK_LIBS=(-lpthread -lm -ldl) ;;
 esac
 
