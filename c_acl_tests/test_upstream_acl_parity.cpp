@@ -283,51 +283,232 @@ int main() {
     }
 
     // =========================================================================
-    // 2. Bidirectional Scalar Binary Parity (`float1f..vector4f`)
+    // 2. Strict 1:1 Scalar Compression Parity (`float1f..vector4f` across precisions)
     // =========================================================================
-    const uint8_t scalar_types[5] = {
-        GD_TRACK_FLOAT1F, GD_TRACK_FLOAT2F, GD_TRACK_FLOAT3F, GD_TRACK_FLOAT4F, GD_TRACK_VECTOR4F
-    };
-    const uint32_t scalar_comps[5] = { 1, 2, 3, 4, 4 };
-    for (int si = 0; si < 5; ++si) {
-        const uint8_t st = scalar_types[si];
-        const uint32_t comps = scalar_comps[si];
-        const uint32_t nt = 4, ns = 20;
-        std::vector<float> sdata(static_cast<size_t>(nt) * ns * comps);
-        for (uint32_t s = 0; s < ns; ++s) {
-            for (uint32_t t = 0; t < nt; ++t) {
-                for (uint32_t c = 0; c < comps; ++c) {
-                    sdata[(static_cast<size_t>(s) * nt + t) * comps + c] =
-                        (t == 0) ? (2.5F + static_cast<float>(c))
-                                 : (std::sin(static_cast<float>(s) * 0.15F + static_cast<float>(c)) * static_cast<float>(t + 1));
+    {
+        const uint8_t scalar_types[5] = {
+            GD_TRACK_FLOAT1F, GD_TRACK_FLOAT2F, GD_TRACK_FLOAT3F, GD_TRACK_FLOAT4F, GD_TRACK_VECTOR4F
+        };
+        const char* scalar_names[5] = {
+            "float1f", "float2f", "float3f", "float4f", "vector4f"
+        };
+        const uint32_t scalar_comps[5] = { 1, 2, 3, 4, 4 };
+        const float precisions[4] = { 0.0F, 0.00000001F, 0.00001F, 0.001F };
+        const uint32_t nt = 6, ns = 24;
+        const float sr = 30.0F;
+
+        uint32_t scalar_failures = 0;
+
+        for (int si = 0; si < 5; ++si) {
+            const uint8_t st = scalar_types[si];
+            const uint32_t comps = scalar_comps[si];
+            std::vector<float> sdata(static_cast<size_t>(nt) * ns * comps, 0.0F);
+            for (uint32_t s = 0; s < ns; ++s) {
+                const float sf = static_cast<float>(s);
+                for (uint32_t t = 0; t < nt; ++t) {
+                    for (uint32_t c = 0; c < comps; ++c) {
+                        const float cf = static_cast<float>(c);
+                        float v = 0.0F;
+                        if (t == 0) {
+                            // Strictly constant across all samples
+                            v = 2.5F + cf;
+                        } else if (t == 1) {
+                            // Tiny drift (~5e-7): animated at prec=0 / 1e-8, constant at 1e-5 / 1e-3
+                            v = 1.0F + cf + 5.0e-7F * std::sin(sf * 0.3F + cf);
+                        } else if (t == 2) {
+                            // Medium drift (~2e-4): animated at prec=0 / 1e-8 / 1e-5, constant at 1e-3
+                            v = -3.0F + cf * 0.5F + 2.0e-4F * std::cos(sf * 0.2F + cf);
+                        } else if (t == 3) {
+                            // Standard smooth animated track
+                            v = std::sin(sf * 0.15F + cf) * 2.0F;
+                        } else if (t == 4) {
+                            // Wide dynamic range track
+                            v = 1000.0F * std::sin(sf * 0.25F + cf * 0.7F) + 0.0002F * sf;
+                        } else {
+                            // Mixed: component 0 constant, other components animated
+                            v = (c == 0) ? -7.25F : (std::cos(sf * 0.19F + cf) * 4.5F);
+                        }
+                        sdata[(static_cast<size_t>(s) * nt + t) * comps + c] = v;
+                    }
                 }
             }
+
+            for (float prec : precisions) {
+                // --- A. Compress with upstream C++ ACL v2.2.0 ---
+                acl::track_array cpp_arr(alloc, nt);
+                for (uint32_t t = 0; t < nt; ++t) {
+                    acl::track_desc_scalarf desc;
+                    desc.output_index = t;
+                    desc.precision = prec;
+                    if (st == GD_TRACK_FLOAT1F) {
+                        auto tr = acl::track_float1f::make_reserve(desc, alloc, ns, sr);
+                        for (uint32_t s = 0; s < ns; ++s) {
+                            tr[s] = sdata[(static_cast<size_t>(s) * nt + t) * comps];
+                        }
+                        cpp_arr[t] = std::move(tr);
+                    } else if (st == GD_TRACK_FLOAT2F) {
+                        auto tr = acl::track_float2f::make_reserve(desc, alloc, ns, sr);
+                        for (uint32_t s = 0; s < ns; ++s) {
+                            const float* p = &sdata[(static_cast<size_t>(s) * nt + t) * comps];
+                            tr[s] = rtm::float2f{ p[0], p[1] };
+                        }
+                        cpp_arr[t] = std::move(tr);
+                    } else if (st == GD_TRACK_FLOAT3F) {
+                        auto tr = acl::track_float3f::make_reserve(desc, alloc, ns, sr);
+                        for (uint32_t s = 0; s < ns; ++s) {
+                            const float* p = &sdata[(static_cast<size_t>(s) * nt + t) * comps];
+                            tr[s] = rtm::float3f{ p[0], p[1], p[2] };
+                        }
+                        cpp_arr[t] = std::move(tr);
+                    } else if (st == GD_TRACK_FLOAT4F) {
+                        auto tr = acl::track_float4f::make_reserve(desc, alloc, ns, sr);
+                        for (uint32_t s = 0; s < ns; ++s) {
+                            const float* p = &sdata[(static_cast<size_t>(s) * nt + t) * comps];
+                            tr[s] = rtm::float4f{ p[0], p[1], p[2], p[3] };
+                        }
+                        cpp_arr[t] = std::move(tr);
+                    } else {
+                        auto tr = acl::track_vector4f::make_reserve(desc, alloc, ns, sr);
+                        for (uint32_t s = 0; s < ns; ++s) {
+                            const float* p = &sdata[(static_cast<size_t>(s) * nt + t) * comps];
+                            tr[s] = rtm::vector_set(p[0], p[1], p[2], p[3]);
+                        }
+                        cpp_arr[t] = std::move(tr);
+                    }
+                }
+
+                acl::compression_settings cset = acl::get_default_compression_settings();
+                acl::compressed_tracks* cpp_ct = nullptr;
+                acl::output_stats cstats;
+                acl::error_result cerr = acl::compress_track_list(alloc, cpp_arr, cset, cpp_ct, cstats);
+                assert(cerr.empty() && cpp_ct != nullptr);
+                const size_t cpp_len = cpp_ct->get_size();
+
+                // --- B. Compress the EXACT same data with Rust `gidgee` ---
+                std::vector<uint8_t> rbuf(65536);
+                size_t rlen = 0;
+                const int32_t grc = gd_compress_scalarf(
+                    sdata.data(), nt, ns, sr, st, prec, rbuf.data(), rbuf.size(), &rlen
+                );
+                if (grc != GD_OK) {
+                    std::fprintf(stderr, "SCALAR FAIL [%s prec=%.8g]: gd_compress_scalarf rc=%d\n",
+                                 scalar_names[si], prec, grc);
+                    ++scalar_failures;
+                    alloc.deallocate(cpp_ct, cpp_len);
+                    continue;
+                }
+
+                uint8_t* aligned = static_cast<uint8_t*>(alloc.allocate(rlen, 16));
+                std::memcpy(aligned, rbuf.data(), rlen);
+                acl::error_result err;
+                const acl::compressed_tracks* rust_ct = acl::make_compressed_tracks(aligned, &err);
+                assert(rust_ct != nullptr && err.empty() && rust_ct->is_valid(true).empty());
+
+                // --- C. Compare bit rates, metadata, bits/frame, and compressed size ---
+                const acl::acl_impl::scalar_tracks_header& cpp_sh = acl::acl_impl::get_scalar_tracks_header(*cpp_ct);
+                const acl::acl_impl::scalar_tracks_header& rust_sh = acl::acl_impl::get_scalar_tracks_header(*rust_ct);
+                const acl::acl_impl::track_metadata* cpp_meta = cpp_sh.get_track_metadata();
+                const acl::acl_impl::track_metadata* rust_meta = rust_sh.get_track_metadata();
+
+                bool meta_match = (cpp_sh.num_bits_per_frame == rust_sh.num_bits_per_frame);
+                for (uint32_t t = 0; t < nt; ++t) {
+                    if (cpp_meta[t].packed != rust_meta[t].packed) {
+                        meta_match = false;
+                    }
+                }
+                const bool size_match = (cpp_len == rlen);
+
+                // --- D. Compare decoded values vs ORIGINAL data and vs EACH OTHER ---
+                acl::decompression_context<acl::debug_scalar_decompression_settings> cpp_ctx;
+                acl::decompression_context<acl::debug_scalar_decompression_settings> rust_via_acl_ctx;
+                assert(cpp_ctx.initialize(*cpp_ct));
+                assert(rust_via_acl_ctx.initialize(*rust_ct));
+
+                float max_cpp_orig_err = 0.0F;
+                float max_rust_orig_err = 0.0F;
+                float max_cross_diff = 0.0F;
+                float max_interp_diff = 0.0F;
+
+                std::vector<float> cpp_s(static_cast<size_t>(nt) * comps, 0.0F);
+                std::vector<float> rust_acl_s(static_cast<size_t>(nt) * comps, 0.0F);
+                std::vector<float> rust_gd_s(static_cast<size_t>(nt) * comps, 0.0F);
+                std::vector<float> cpp_gd_s(static_cast<size_t>(nt) * comps, 0.0F);
+
+                for (uint32_t s = 0; s < ns; ++s) {
+                    const float pt = static_cast<float>(s) / sr;
+                    cpp_ctx.seek(pt, acl::sample_rounding_policy::none);
+                    rust_via_acl_ctx.seek(pt, acl::sample_rounding_policy::none);
+                    CppScalarWriter w_cpp(cpp_s.data());
+                    CppScalarWriter w_racl(rust_acl_s.data());
+                    cpp_ctx.decompress_tracks(w_cpp);
+                    rust_via_acl_ctx.decompress_tracks(w_racl);
+
+                    assert(gd_decompress_scalarf(rbuf.data(), rlen, pt, GD_ROUND_NONE, rust_gd_s.data(), rust_gd_s.size()) == GD_OK);
+                    assert(gd_decompress_scalarf(reinterpret_cast<const uint8_t*>(cpp_ct), cpp_len, pt, GD_ROUND_NONE, cpp_gd_s.data(), cpp_gd_s.size()) == GD_OK);
+
+                    for (uint32_t t = 0; t < nt; ++t) {
+                        for (uint32_t c = 0; c < comps; ++c) {
+                            const size_t k = static_cast<size_t>(t) * comps + c;
+                            const float orig = sdata[(static_cast<size_t>(s) * nt + t) * comps + c];
+                            max_cpp_orig_err = std::fmax(max_cpp_orig_err, std::fabs(cpp_s[k] - orig));
+                            max_rust_orig_err = std::fmax(max_rust_orig_err, std::fabs(rust_gd_s[k] - orig));
+                            max_cross_diff = std::fmax(max_cross_diff, std::fabs(cpp_s[k] - rust_gd_s[k]));
+                            max_cross_diff = std::fmax(max_cross_diff, std::fabs(rust_acl_s[k] - rust_gd_s[k]));
+                            max_cross_diff = std::fmax(max_cross_diff, std::fabs(cpp_s[k] - cpp_gd_s[k]));
+                        }
+                    }
+                }
+
+                // Mid-sample linear interpolation check
+                {
+                    const float pt = 7.35F / sr;
+                    cpp_ctx.seek(pt, acl::sample_rounding_policy::none);
+                    rust_via_acl_ctx.seek(pt, acl::sample_rounding_policy::none);
+                    CppScalarWriter w_cpp(cpp_s.data());
+                    CppScalarWriter w_racl(rust_acl_s.data());
+                    cpp_ctx.decompress_tracks(w_cpp);
+                    rust_via_acl_ctx.decompress_tracks(w_racl);
+                    assert(gd_decompress_scalarf(rbuf.data(), rlen, pt, GD_ROUND_NONE, rust_gd_s.data(), rust_gd_s.size()) == GD_OK);
+                    for (size_t k = 0; k < cpp_s.size(); ++k) {
+                        max_interp_diff = std::fmax(max_interp_diff, std::fabs(cpp_s[k] - rust_gd_s[k]));
+                        max_interp_diff = std::fmax(max_interp_diff, std::fabs(rust_acl_s[k] - rust_gd_s[k]));
+                    }
+                }
+
+                // Tolerance: exact <= prec (with 0.0F exact for prec == 0.0F; allow tiny float rounding slack only for non-zero prec if ACL itself exceeds by <= 1 ULP, though ACL enforces <= prec strictly!)
+                const bool orig_err_ok = (max_rust_orig_err <= prec) && (max_cpp_orig_err <= prec);
+                const bool cross_ok = (max_cross_diff <= 1.0e-6F) && (max_interp_diff <= 1.0e-5F);
+                const bool byte_exact = (cpp_len == rlen) && (std::memcmp(cpp_ct, rbuf.data(), cpp_len) == 0);
+
+                if (!meta_match || !size_match || !orig_err_ok || !cross_ok || !byte_exact) {
+                    ++scalar_failures;
+                    std::fprintf(stderr,
+                        "SCALAR MISMATCH [%s prec=%.8g]: size cpp=%zu rust=%zu | bpf cpp=%u rust=%u | byte_exact=%d | orig_err cpp=%.3e rust=%.3e (lim=%.3e) | cross_diff=%.3e interp=%.3e\n"
+                        "  bit_rates cpp : [%u, %u, %u, %u, %u, %u]\n"
+                        "  bit_rates rust: [%u, %u, %u, %u, %u, %u]\n",
+                        scalar_names[si], prec, cpp_len, rlen,
+                        cpp_sh.num_bits_per_frame, rust_sh.num_bits_per_frame,
+                        byte_exact ? 1 : 0,
+                        max_cpp_orig_err, max_rust_orig_err, prec,
+                        max_cross_diff, max_interp_diff,
+                        cpp_meta[0].get_bit_rate(), cpp_meta[1].get_bit_rate(), cpp_meta[2].get_bit_rate(),
+                        cpp_meta[3].get_bit_rate(), cpp_meta[4].get_bit_rate(), cpp_meta[5].get_bit_rate(),
+                        rust_meta[0].get_bit_rate(), rust_meta[1].get_bit_rate(), rust_meta[2].get_bit_rate(),
+                        rust_meta[3].get_bit_rate(), rust_meta[4].get_bit_rate(), rust_meta[5].get_bit_rate()
+                    );
+                } else {
+                    ++total_checks;
+                }
+
+                alloc.deallocate(aligned, rlen);
+                alloc.deallocate(cpp_ct, cpp_len);
+            }
         }
-        std::vector<uint8_t> rbuf(16384);
-        size_t rlen = 0;
-        assert(gd_compress_scalarf(sdata.data(), nt, ns, 30.0F, st, 1.0e-4F, rbuf.data(), rbuf.size(), &rlen) == GD_OK);
 
-        uint8_t* aligned = static_cast<uint8_t*>(alloc.allocate(rlen, 16));
-        std::memcpy(aligned, rbuf.data(), rlen);
-        acl::error_result err;
-        const acl::compressed_tracks* ct = acl::make_compressed_tracks(aligned, &err);
-        assert(ct != nullptr && err.empty() && ct->is_valid(true).empty());
-
-        acl::decompression_context<acl::debug_scalar_decompression_settings> sctx;
-        assert(sctx.initialize(*ct));
-        const float pt = 7.35F / 30.0F;
-        sctx.seek(pt, acl::sample_rounding_policy::none);
-        std::vector<float> cpp_s(static_cast<size_t>(nt) * comps, 0.0F);
-        CppScalarWriter sw(cpp_s.data());
-        sctx.decompress_tracks(sw);
-
-        std::vector<float> rust_s(static_cast<size_t>(nt) * comps, 0.0F);
-        assert(gd_decompress_scalarf(rbuf.data(), rlen, pt, GD_ROUND_NONE, rust_s.data(), rust_s.size()) == GD_OK);
-        for (size_t k = 0; k < cpp_s.size(); ++k) {
-            assert(std::fabs(cpp_s[k] - rust_s[k]) < 1.0e-5F);
+        if (scalar_failures > 0) {
+            std::fprintf(stderr, "TOTAL SCALAR PARITY FAILURES: %u / 20\n", scalar_failures);
+            return 1;
         }
-        ++total_checks;
-        alloc.deallocate(aligned, rlen);
     }
 
     // =========================================================================
