@@ -1,0 +1,21 @@
+[package]
+name = "gidgee-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "WebAssembly SIMD128 bindings for gidgee animation compression and decompression."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+stress-bench = []
+
+[dependencies]
+gidgee = { path = "../gidgee", default-features = false, features = ["alloc"] }
+mulga = { workspace = true }
+wasm-bindgen = "0.2"

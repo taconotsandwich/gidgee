@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gidgee",
+    "crates/gidgee-ffi",
+    "crates/gidgee-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/taconotsandwich/gidgee"
+
+[workspace.dependencies]
+bytemuck = { version = "1.25", default-features = false }
+mulga = { version = "0.1.0", path = "../mulga/crates/mulga", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

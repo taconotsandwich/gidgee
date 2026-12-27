@@ -1,0 +1,37 @@
+[package]
+name = "gidgee"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/gidgee"
+readme = "README.md"
+description = "Safe, no_std animation compression crate built on mulga with nfrechette/acl v2.2.0 binary and behavioral parity"
+keywords = ["animation", "compression", "simd", "gamedev", "no_std"]
+categories = ["algorithms", "compression", "game-development", "mathematics", "no-std"]
+
+[features]
+default = ["std"]
+std = ["alloc", "mulga/std", "glam/std", "bytemuck/extern_crate_std", "half/std"]
+alloc = ["mulga/alloc", "half/alloc"]
+serde = ["dep:serde", "mulga/serde", "glam/serde", "half/serde"]
+
+[dependencies]
+mulga = { workspace = true }
+glam = { version = "0.33", default-features = false, features = ["nostd-libm", "f64", "integer-types", "bytemuck", "approx"] }
+bytemuck = { version = "1.25", default-features = false, features = ["derive", "min_const_generics"] }
+half = { version = "2.7", default-features = false, features = ["bytemuck"] }
+libm = { version = "0.2", default-features = false }
+approx = { version = "0.5", default-features = false }
+wide = { version = "1.8", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["derive"], optional = true }
+
+[dev-dependencies]
+proptest = "1.6"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[package.metadata.docs.rs]
+all-features = true

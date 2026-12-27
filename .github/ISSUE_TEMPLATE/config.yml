@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: API Documentation (docs.rs)
+    url: https://docs.rs/gidgee
+    about: Browse full Rust API documentation for gidgee.
+  - name: Benchmarks vs. C++ ACL
+    url: https://github.com/taconotsandwich/gidgee/blob/main/BENCHMARKS.md
+    about: View head-to-head speed, compressed size, and heap benchmarks.

@@ -1,0 +1,22 @@
+[package]
+name = "gidgee-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Zero-unwind C11 ABI bindings for gidgee, enabling bidirectional verification against C++ nfrechette/acl v2.2.0."
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["std"]
+std = ["alloc", "gidgee/std"]
+alloc = ["gidgee/alloc"]
+
+[dependencies]
+bytemuck = { workspace = true }
+gidgee = { path = "../gidgee", default-features = false }
+mulga = { workspace = true }

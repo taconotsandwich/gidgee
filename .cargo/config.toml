@@ -1,0 +1,16 @@
+# Hardware SIMD codegen baselines for Acacia / gidgee
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "target-cpu=apple-m1"]
+
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
+runner = "qemu-aarch64 -L /usr/aarch64-linux-gnu"
+
+[target.'cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))']
+rustflags = ["-C", "target-feature=+neon"]
+
+[target.'cfg(target_arch = "wasm32")']
+rustflags = ["-C", "target-feature=+simd128,+nontrapping-fptoint,+bulk-memory"]
