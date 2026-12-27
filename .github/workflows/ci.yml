@@ -112,7 +112,7 @@ jobs:
 
   macos-and-ios:
     name: macOS (Apple Silicon + Intel) & iOS (Device + Simulator)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -201,7 +201,7 @@ jobs:
         working-directory: gidgee
         shell: msys2 {0}
         run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
+          export PATH="$(cygpath -u "${CARGO_HOME:-${USERPROFILE}/.cargo}")/bin:$PATH"
           CARGO_BUILD_TARGET=x86_64-pc-windows-gnu CC=gcc CXX=g++ ./c_acl_tests/run_c_tests.sh
 
   android-arm64-and-x86_64:
