@@ -899,12 +899,38 @@ impl<'a> CompressedTracksView<'a> {
                     && self.is_wrap_optimized()
             }
         };
+        let last_sample = ns - 1;
+        if ns <= 16_777_216 && sample_time.is_finite() {
+            let clamped_t = sample_time.max(0.0_f32);
+            #[allow(clippy::cast_precision_loss)]
+            let max_idx_f = if wrap { ns as f32 } else { last_sample as f32 };
+            let prod = clamped_t * self.sample_rate();
+            let s_idx = if prod < max_idx_f { prod } else { max_idx_f };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let i0 = s_idx as u32;
+            let (idx0, idx1, raw_alpha) = if wrap {
+                if i0 >= ns {
+                    (0, 0, 0.0_f32)
+                } else {
+                    let next = if i0 + 1 < ns { i0 + 1 } else { 0 };
+                    #[allow(clippy::cast_precision_loss)]
+                    let frac = (s_idx - (i0 as f32)).clamp(0.0, 1.0);
+                    (i0, next, frac)
+                }
+            } else if i0 >= last_sample {
+                (last_sample, last_sample, 0.0_f32)
+            } else {
+                #[allow(clippy::cast_precision_loss)]
+                let frac = (s_idx - (i0 as f32)).clamp(0.0, 1.0);
+                (i0, i0 + 1, frac)
+            };
+            return (idx0, idx1, rounding_policy.apply(raw_alpha));
+        }
         let clamped_time = if sample_time.is_finite() && sample_time > 0.0 {
             f64::from(sample_time)
         } else {
             0.0_f64
         };
-        let last_sample = ns - 1;
         let max_index = if wrap {
             f64::from(ns)
         } else {
@@ -3599,7 +3625,7 @@ fn decode_scalar_const_or_raw<const NCOMP: usize>(
                 a0
             } else {
                 let a1 = read_raw_f32_be(anim_buf, bo1 + 32 * k)?;
-                (a0 * (1.0 - eff_alpha)) + (a1 * eff_alpha)
+                (a1 * eff_alpha) + (a0 - (a0 * eff_alpha))
             };
         }
         Ok(f32x4::from_array(arr))
@@ -3749,7 +3775,7 @@ fn decompress_scalar_all_typed<const NCOMP: usize, const IS_VEC4: bool, W: Track
                 let q1_i = unpack_nlane_const_i32x4::<NCOMP>(anim_buf, bo1, nb)?;
                 let v0v = ((q0_i.round_float() * inv_m) * ex_v) + mn_v;
                 let v1v = ((q1_i.round_float() * inv_m) * ex_v) + mn_v;
-                ((v1v - v0v) * eff_alpha_v) + v0v
+                (v1v * eff_alpha_v) + (v0v - (v0v * eff_alpha_v))
             }
         } else {
             decode_scalar_const_or_raw::<NCOMP>(

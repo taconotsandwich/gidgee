@@ -213,8 +213,8 @@ pub fn compress_scalar_tracks(
     let mut track_rates = Vec::with_capacity(num_tracks);
     let mut track_mins = vec![[0.0_f32; 4]; num_tracks];
     let mut track_exts = vec![[0.0_f32; 4]; num_tracks];
+    let mut track_norms: Vec<Vec<[f32; 4]>> = Vec::with_capacity(num_tracks);
     let mut max_error = 0.0_f32;
-    let mut norm_scratch = vec![wide::f32x4::splat(0.0); num_samples];
 
     for (t, desc) in tracks.descriptions().iter().enumerate() {
         let mut mn = if num_samples == 0 {
@@ -247,93 +247,89 @@ pub fn compress_scalar_tracks(
         track_mins[t] = mn;
         track_exts[t] = ext;
 
-        if num_samples <= 1 || (!ext_overflow && max_span <= desc.constant_threshold) {
+        // Upstream ACL v2.2.0 `compact.scalar.h` + `track_range.h`:
+        // A scalarf track is constant iff every active component has `|extent| < desc.precision`.
+        // (When `precision == 0.0`, `|extent| < 0.0` is false, matching ACL's lossless behavior.)
+        let is_constant = num_samples == 0
+            || (!ext_overflow && ext[..comps].iter().all(|&e| e.abs() < desc.precision));
+
+        if is_constant {
             meta.push(0_u8);
             track_rates.push(0_u8);
-            for &val in mn.iter().take(comps) {
+            track_norms.push(Vec::new());
+            // Upstream ACL `write_track_data_impl.h` writes `sample[0]` as the constant value.
+            let sample0: &[f32] = if num_samples > 0 {
+                tracks.sample_lanes(0, t)
+            } else {
+                &[0.0_f32; 4]
+            };
+            for &val in sample0.iter().take(comps) {
                 push_f32_le(&mut const_bytes, val);
             }
             max_error = max_error.max(max_span);
         } else if ext_overflow || settings.scalar_format == ScalarFormat8::ScalarfFull {
             meta.push(K_HIGHEST_BIT_RATE);
             track_rates.push(K_HIGHEST_BIT_RATE);
+            track_norms.push(Vec::new());
         } else {
-            let min_rate = if cfg!(miri) {
-                16_u8
-            } else {
-                match settings.level {
-                    CompressionLevel8::Lowest => 8_u8,
-                    CompressionLevel8::Low => 4_u8,
-                    _ => 1_u8,
-                }
-            };
-            let mn_v = wide::f32x4::from_array(mn);
-            let ext_v = wide::f32x4::from_array(ext);
-            let inv_ext_v = wide::f32x4::from_array([
-                if ext[0] > 0.0 { 1.0 / ext[0] } else { 0.0 },
-                if ext[1] > 0.0 { 1.0 / ext[1] } else { 0.0 },
-                if ext[2] > 0.0 { 1.0 / ext[2] } else { 0.0 },
-                if ext[3] > 0.0 { 1.0 / ext[3] } else { 0.0 },
-            ]);
-            for (s, slot) in norm_scratch.iter_mut().enumerate().take(num_samples) {
+            // Upstream ACL v2.2.0 `normalize.scalar.h`:
+            // `(value - range_min) / range_extent`, clamped `<= 1.0`, zeroed where `extent < 1e-9`.
+            let mut norms = Vec::with_capacity(num_samples);
+            for s in 0..num_samples {
                 let lanes = tracks.sample_lanes(s, t);
-                let mut arr = [0.0_f32; 4];
-                arr[..comps].copy_from_slice(&lanes[..comps]);
-                let lv = wide::f32x4::from_array(arr);
-                *slot = ((lv - mn_v) * inv_ext_v)
-                    .max(wide::f32x4::splat(0.0))
-                    .min(wide::f32x4::splat(1.0));
+                let mut nv = [0.0_f32; 4];
+                for k in 0..comps {
+                    if ext[k] < 1.0e-9_f32 {
+                        nv[k] = 0.0;
+                    } else {
+                        nv[k] = ((lanes[k] - mn[k]) / ext[k]).clamp(0.0, 1.0);
+                    }
+                }
+                norms.push(nv);
             }
-            let eval_scalar_br = |br: u8| -> f32 {
-                let nb = K_BIT_RATE_NUM_BITS[br as usize];
+
+            // Upstream ACL v2.2.0 `quantize.scalar.h`:
+            // Start at `k_highest_bit_rate` (24 = raw f32) and scan downward `23..=1`,
+            // breaking on the first bit rate whose reconstructed error exceeds `desc.precision`.
+            let mut best_bit_rate = K_HIGHEST_BIT_RATE;
+            let mut best_err = 0.0_f32;
+            for bit_rate in (1..K_HIGHEST_BIT_RATE).rev() {
+                let nb = K_BIT_RATE_NUM_BITS[bit_rate as usize];
                 #[allow(clippy::cast_precision_loss)]
                 let max_val = ((1_u32 << nb) - 1) as f32;
-                let max_v = wide::f32x4::splat(max_val);
-                let inv_max_v = wide::f32x4::splat(1.0 / max_val);
-                let half_v = wide::f32x4::splat(0.5);
-                let mut worst_norm_v = wide::f32x4::splat(0.0);
-                for &nv in &norm_scratch[..num_samples] {
-                    let q_v = ((nv * max_v) + half_v).floor();
-                    worst_norm_v = worst_norm_v.max(((q_v * inv_max_v) - nv).abs());
-                }
-                let w_arr = (worst_norm_v * ext_v).to_array();
-                let mut worst = 0.0_f32;
-                for &lane_err in w_arr.iter().take(comps) {
-                    if !lane_err.is_finite() {
-                        return f32::INFINITY;
+                let inv_max_val = 1.0_f32 / max_val;
+
+                let mut is_error_too_high = false;
+                let mut worst_at_br = 0.0_f32;
+                'samples: for (s, nv) in norms.iter().enumerate().take(num_samples) {
+                    let raw = tracks.sample_lanes(s, t);
+                    for k in 0..comps {
+                        let packed = (nv[k] * max_val).round_symmetric();
+                        let decayed_norm = packed * inv_max_val;
+                        let decayed = (decayed_norm * ext[k]) + mn[k];
+                        let delta = (raw[k] - decayed).abs();
+                        if !delta.is_finite() || delta > desc.precision {
+                            is_error_too_high = true;
+                            break 'samples;
+                        }
+                        worst_at_br = worst_at_br.max(delta);
                     }
-                    worst = worst.max(lane_err);
                 }
-                worst
-            };
-            let mut lo = min_rate;
-            let mut hi = K_HIGHEST_BIT_RATE;
-            let mut chosen_err = 0.0_f32;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let err = eval_scalar_br(mid);
-                if err.is_finite() && err <= desc.precision {
-                    hi = mid;
-                    chosen_err = err;
-                } else {
-                    lo = mid + 1;
+                if is_error_too_high {
+                    break;
                 }
+                best_bit_rate = bit_rate;
+                best_err = worst_at_br;
             }
-            let mut chosen = lo;
-            if chosen > min_rate {
-                let prev_err = eval_scalar_br(chosen - 1);
-                if prev_err.is_finite() && prev_err <= desc.precision {
-                    chosen -= 1;
-                    chosen_err = prev_err;
-                }
+
+            if best_bit_rate == K_HIGHEST_BIT_RATE {
+                best_err = 0.0;
             }
-            if chosen == K_HIGHEST_BIT_RATE {
-                chosen_err = 0.0;
-            }
-            max_error = max_error.max(chosen_err);
-            meta.push(chosen);
-            track_rates.push(chosen);
-            if chosen < K_HIGHEST_BIT_RATE {
+            max_error = max_error.max(best_err);
+            meta.push(best_bit_rate);
+            track_rates.push(best_bit_rate);
+            track_norms.push(norms);
+            if best_bit_rate < K_HIGHEST_BIT_RATE {
                 for &val in mn.iter().take(comps) {
                     push_f32_le(&mut range_bytes, val);
                 }
@@ -349,31 +345,26 @@ pub fn compress_scalar_tracks(
         .map(|&br| usize::from(K_BIT_RATE_NUM_BITS[br as usize]) * comps)
         .sum();
     let total_anim_bits = bits_per_frame * num_samples;
-    let anim_byte_len = total_anim_bits.div_ceil(8) + 8; // +8 tail guard for fast u64 BE reads
-    let mut anim_bytes = vec![0_u8; anim_byte_len];
+    let exact_anim_len = total_anim_bits.div_ceil(8);
+    let mut anim_bytes = vec![0_u8; exact_anim_len + 8];
     let mut bo = 0_usize;
+    #[allow(clippy::needless_range_loop)]
     for s in 0..num_samples {
         for t in 0..num_tracks {
             let br = track_rates[t];
             if br == 0 {
                 continue;
             }
-            let lanes = tracks.sample_lanes(s, t);
             if br == K_HIGHEST_BIT_RATE {
+                let lanes = tracks.sample_lanes(s, t);
                 for &v in lanes.iter().take(comps) {
                     write_raw_f32_be(&mut anim_bytes, bo, v);
                     bo += 32;
                 }
             } else {
                 let nb = K_BIT_RATE_NUM_BITS[br as usize];
-                let mn = track_mins[t];
-                let ext = track_exts[t];
-                for k in 0..comps {
-                    let norm = if ext[k] > 0.0 {
-                        (lanes[k] - mn[k]) / ext[k]
-                    } else {
-                        0.0
-                    };
+                let nv = track_norms[t][s];
+                for &norm in nv.iter().take(comps) {
                     let q = pack_scalar_unsigned(norm, nb);
                     write_bits_be_u32(&mut anim_bytes, bo, q, nb);
                     bo += usize::from(nb);
@@ -381,9 +372,9 @@ pub fn compress_scalar_tracks(
             }
         }
     }
-    // Trim exact animated stream to 4-byte boundary matching ACL's buffer size conventions
-    let trimmed_anim_len = align_to(total_anim_bits.div_ceil(8), 4).unwrap_or(anim_bytes.len());
-    anim_bytes.truncate(trimmed_anim_len);
+    // Upstream ACL `compress.scalar.impl.h`: `animated_values_size = (animated_num_bits + 7) / 8`
+    // (unaligned) followed by exactly 15 bytes of tail slack when no optional metadata is present.
+    anim_bytes.truncate(exact_anim_len);
 
     let mut body = Vec::new();
     // tracks_header (24 B)
@@ -394,9 +385,23 @@ pub fn compress_scalar_tracks(
     #[allow(clippy::cast_possible_truncation)]
     {
         push_u32_le(&mut body, num_tracks as u32);
-        push_u32_le(&mut body, num_samples as u32);
+        push_u32_le(
+            &mut body,
+            if num_tracks != 0 {
+                num_samples as u32
+            } else {
+                0
+            },
+        );
     }
-    push_f32_le(&mut body, tracks.sample_rate());
+    push_f32_le(
+        &mut body,
+        if num_tracks != 0 {
+            tracks.sample_rate()
+        } else {
+            0.0
+        },
+    );
     let misc_packed = u32::from(is_wrap_optimized) << 30;
     push_u32_le(&mut body, misc_packed);
 
@@ -425,8 +430,8 @@ pub fn compress_scalar_tracks(
     body.extend_from_slice(&range_bytes);
     pad_to_align(&mut body, sth_body_off, 4);
     body.extend_from_slice(&anim_bytes);
-    // ACL v2.2.0 appends 15 bytes of tail slack for 16-byte unaligned SIMD bit loads.
-    body.extend_from_slice(&[0_u8; 16]);
+    // ACL v2.2.0 appends exactly 15 bytes of tail slack for 16-byte unaligned SIMD bit loads.
+    body.extend_from_slice(&[0_u8; 15]);
 
     let sealed = seal_raw_buffer(&body);
     let buf = CompressedTracksBuf::from_raw_vec(&sealed);
