@@ -108,7 +108,7 @@ MUTANTS = [
     (
         "M13_shell_metric_distance_sqrt",
         "crates/gidgee/src/track_array.rs",
-        "libm::sqrtf(max_sq)",
+        "wide::f32x4::splat(max_sq).sqrt().to_array()[0]",
         "0.0",
         ["-p", "gidgee", "--test", "behavior_parity"],
     ),
@@ -123,8 +123,8 @@ MUTANTS = [
     (
         "M15_uninitialized_context_seek_guard",
         "crates/gidgee/src/decompress.rs",
-        "self.has_seeked = true;",
-        "self.has_seeked = false;",
+        "self.alpha = 0.0;\n            self.ctx_flags |= CTX_HAS_SEEKED;",
+        "self.alpha = 0.0;\n            self.ctx_flags &= !CTX_HAS_SEEKED;",
         ["-p", "gidgee", "--lib"],
     ),
     (
