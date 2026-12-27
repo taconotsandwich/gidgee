@@ -222,12 +222,15 @@ pub fn compress_scalarf_wasm(
     if data.len() < needed {
         return Err(JsError::new("scalar input slice too short"));
     }
+    if !precision.is_finite() || precision < 0.0 {
+        return Err(JsError::new("precision must be finite and >= 0"));
+    }
     let mut descs = Vec::with_capacity(num_tracks);
     for i in 0..num_tracks {
         #[allow(clippy::cast_possible_truncation)]
         descs.push(TrackDescScalarf {
             output_index: i as u32,
-            precision: precision.max(1.0e-7),
+            precision,
             ..TrackDescScalarf::default()
         });
     }

@@ -336,8 +336,8 @@ impl TrackArrayScalarf {
             return Err(GidgeeError::InvalidTrackCount);
         }
         for d in &mut descs {
-            d.precision = if d.precision.is_finite() && d.precision > 0.0 {
-                d.precision.max(1.0e-7)
+            d.precision = if d.precision.is_finite() && d.precision >= 0.0 {
+                d.precision
             } else {
                 1.0e-5
             };

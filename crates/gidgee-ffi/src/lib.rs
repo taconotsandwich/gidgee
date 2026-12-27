@@ -904,7 +904,12 @@ pub unsafe extern "C" fn gd_compress_scalarf(
     if comps == 0 {
         return GD_ERR_TRACK_TYPE_MISMATCH;
     }
-    if (num_tracks > 0 && num_samples == 0) || !sample_rate.is_finite() || sample_rate <= 0.0 {
+    if (num_tracks > 0 && num_samples == 0)
+        || !sample_rate.is_finite()
+        || sample_rate <= 0.0
+        || !precision.is_finite()
+        || precision < 0.0
+    {
         return GD_ERR_INVALID_ARGS;
     }
     let nt = num_tracks as usize;
@@ -940,7 +945,7 @@ pub unsafe extern "C" fn gd_compress_scalarf(
         #[allow(clippy::cast_possible_truncation)]
         descs.push(TrackDescScalarf {
             output_index: i as u32,
-            precision: precision.max(1.0e-7),
+            precision,
             ..TrackDescScalarf::default()
         });
     }

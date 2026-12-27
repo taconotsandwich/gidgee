@@ -549,3 +549,107 @@ fn wrap_optimized_loop_duration_and_boundary_parity() {
     assert_eq!(open_view.num_samples(), 61);
     assert!((open_view.duration() - 2.0).abs() < 1.0e-6);
 }
+
+#[test]
+fn test_scalar_compression_precision_tiers_and_constant_detection() {
+    let precisions = [0.0_f32, 1.0e-8_f32, 1.0e-5_f32, 1.0e-3_f32];
+    let track_types = [
+        TrackType8::Float1f,
+        TrackType8::Float2f,
+        TrackType8::Float3f,
+        TrackType8::Float4f,
+        TrackType8::Vector4f,
+    ];
+    let nt = 6_usize;
+    let ns = if cfg!(miri) { 6_usize } else { 25_usize };
+
+    for ttype in track_types {
+        let comps = ttype.scalar_components();
+        for precision in precisions {
+            let descs: Vec<TrackDescScalarf> = (0..nt)
+                .map(|i| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    TrackDescScalarf {
+                        output_index: i as u32,
+                        precision,
+                        ..TrackDescScalarf::default()
+                    }
+                })
+                .collect();
+
+            let mut data = Vec::with_capacity(nt * ns * comps);
+            for s in 0..ns {
+                #[allow(clippy::cast_precision_loss)]
+                let sf = s as f32;
+                let u = sf / 24.0_f32;
+                for t in 0..nt {
+                    for c in 0..comps {
+                        #[allow(clippy::cast_precision_loss)]
+                        let cf = c as f32;
+                        let v = match t {
+                            0 => 3.5_f32 + cf * 0.25_f32,
+                            1 => 1.0_f32 + cf * 0.1_f32 + u * 5.0e-7_f32,
+                            2 => -2.0_f32 + cf * 0.5_f32 + (u - 0.5_f32) * 2.0e-4_f32,
+                            3 => libm::sinf(sf * 0.27_f32 + cf * 0.8_f32) * (1.5_f32 + cf),
+                            4 => 1000.0_f32 * libm::cosf(sf * 0.19_f32 + cf) + 250.0_f32 * u,
+                            _ => {
+                                if c == 0 {
+                                    7.25_f32
+                                } else {
+                                    libm::sinf(sf * 0.4_f32 + cf) * 3.0_f32
+                                }
+                            }
+                        };
+                        data.push(v);
+                    }
+                }
+            }
+
+            let arr = TrackArrayScalarf::new(ttype, nt, ns, 30.0, descs, data.clone())
+                .expect("precision >= 0.0 must be accepted");
+            let (buf, stats) =
+                compress_scalar_tracks(&arr, &CompressionSettings::default()).unwrap();
+            assert!(
+                stats.max_error <= precision,
+                "{ttype:?} prec={precision}: stats.max_error {} > {precision}",
+                stats.max_error
+            );
+
+            let view = buf.as_view().unwrap();
+            let mut ctx = DecompressionContext::new();
+            ctx.initialize(view);
+            let mut out = vec![0.0_f32; nt * comps];
+
+            for s in 0..ns {
+                #[allow(clippy::cast_precision_loss)]
+                let sample_time = (s as f32) / 30.0_f32;
+                ctx.seek(sample_time, SampleRoundingPolicy::None).unwrap();
+                let mut w = SliceScalarWriter::new(&mut out);
+                ctx.decompress_tracks(&mut w).unwrap();
+
+                for t in 0..nt {
+                    for c in 0..comps {
+                        let orig = data[(s * nt + t) * comps + c];
+                        let dec = out[t * comps + c];
+                        let err = (dec - orig).abs();
+                        assert!(
+                            err <= precision,
+                            "{ttype:?} prec={precision} s={s} t={t} c={c}: err={err} > {precision}"
+                        );
+                    }
+                }
+            }
+
+            // Verify sample[0] is stored for constant tracks (`t == 2` at `precision = 1e-3`, where
+            // `sample[0] = -2.0 - 1e-4` while `min` is the same, and `t == 1` with `u` increasing
+            // from 0..1 -> sample[0] == 1.0 + cf*0.1).
+            if precision >= 1.0e-3_f32 {
+                ctx.seek(0.0, SampleRoundingPolicy::None).unwrap();
+                let mut w = SliceScalarWriter::new(&mut out);
+                ctx.decompress_tracks(&mut w).unwrap();
+                assert_eq!(out[comps].to_bits(), data[comps].to_bits());
+                assert_eq!(out[2 * comps].to_bits(), data[2 * comps].to_bits());
+            }
+        }
+    }
+}
