@@ -115,6 +115,7 @@ impl ScalarHeaderCache {
     };
 }
 
+#[cfg_attr(kani, allow(dead_code))]
 #[inline]
 fn floats_all_safe_bounded(bytes: &[u8]) -> bool {
     let (chunks, rem) = bytes.as_chunks::<4>();
@@ -127,6 +128,7 @@ fn floats_all_safe_bounded(bytes: &[u8]) -> bool {
     rem.is_empty()
 }
 
+#[cfg_attr(kani, allow(dead_code))]
 #[inline]
 fn verify_sub_track_group_exact(
     data: &[u8],
@@ -247,6 +249,7 @@ impl<'a> CompressedTracksView<'a> {
         }
         let misc_packed = u32::from_le_bytes([hdr32[28], hdr32[29], hdr32[30], hdr32[31]]);
 
+        #[cfg_attr(kani, allow(unused_mut))]
         let mut flags = 0_u16;
         let mut rot_fmt = RotationFormat8::QuatfFull;
         let mut trans_fmt = VectorFormat8::Vector3fFull;
@@ -378,6 +381,9 @@ impl<'a> CompressedTracksView<'a> {
                     ));
                 }
 
+                // Optional fast-path hint pre-scan (`TV_*` bitflags); `flags == 0` always takes
+                // the fully bounds-checked path, so skip under Kani to avoid symbolic loop blowup.
+                #[cfg(not(kani))]
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     let nt_usize = num_tracks as usize;
@@ -567,6 +573,7 @@ impl<'a> CompressedTracksView<'a> {
                     });
                 };
                 let bits_per_frame = u32::from_le_bytes([sh[0], sh[1], sh[2], sh[3]]);
+                let _ = bits_per_frame;
                 let sth64 = STH_OFF as u64;
                 let slice_len64 = slice.len() as u64;
                 let meta_off64 =
@@ -587,6 +594,8 @@ impl<'a> CompressedTracksView<'a> {
                         "scalar table offset out of bounds",
                     ));
                 }
+                // Optional fast-path hint pre-scan (`TV_ALL_SIMPLE_VAR`); `flags == 0` is always valid.
+                #[cfg(not(kani))]
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     let ncomp = track_type.scalar_components();
@@ -1516,10 +1525,10 @@ impl TrackWriter for SliceVqsWriter<'_> {
     }
     #[inline]
     fn write_translation_vec3a(&mut self, track_index: u32, translation: glam::Vec3A) {
-        use glam::{BVec4A, Vec3Swizzles};
+        use glam::Vec3Swizzles;
         if let Some(slot) = self.poses.get_mut(track_index as usize) {
             slot.translation_scale = Vec4::select(
-                BVec4A::new(true, true, true, false),
+                [true, true, true, false].into(),
                 translation.xyzx(),
                 slot.translation_scale,
             );
@@ -1527,9 +1536,9 @@ impl TrackWriter for SliceVqsWriter<'_> {
     }
     #[inline]
     fn write_translations_4_vec3a(&mut self, base_track: u32, translations: [glam::Vec3A; 4]) {
-        use glam::{BVec4A, Vec3Swizzles};
+        use glam::Vec3Swizzles;
         let b = base_track as usize;
-        let mask = BVec4A::new(true, true, true, false);
+        let mask = [true, true, true, false].into();
         if let Some(dst) = self.poses.get_mut(b..b + 4) {
             dst[0].translation_scale =
                 Vec4::select(mask, translations[0].xyzx(), dst[0].translation_scale);
@@ -2739,11 +2748,51 @@ impl<'a> DecompressionContext<'a> {
             TrackCategory8::Transformf => {
                 self.decompress_single_transform_track(tracks, track_index as usize, writer)
             }
-            TrackCategory8::Scalarf => {
-                self.decompress_scalar_impl(tracks, Some(track_index as usize), writer)
-            }
+            TrackCategory8::Scalarf => decompress_scalar_single_track(
+                tracks,
+                self.frame0,
+                self.frame1,
+                self.alpha,
+                self.rounding_policy(),
+                track_index as usize,
+                writer,
+            ),
             _ => Err(GidgeeError::TrackTypeMismatch),
         }
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn decompress_scalar_track<W: TrackWriter>(
+        &self,
+        track_index: u32,
+        writer: &mut W,
+    ) -> Result<(), GidgeeError> {
+        let tracks = self
+            .tracks
+            .as_ref()
+            .ok_or(GidgeeError::UninitializedContext)?;
+        if (self.ctx_flags & CTX_HAS_SEEKED) == 0 {
+            return Err(GidgeeError::UninitializedContext);
+        }
+        let nt = tracks.num_tracks();
+        if track_index >= nt {
+            return Err(GidgeeError::TrackIndexOutOfBounds {
+                index: track_index,
+                num_tracks: nt,
+            });
+        }
+        if tracks.track_type().category() != TrackCategory8::Scalarf {
+            return Err(GidgeeError::TrackTypeMismatch);
+        }
+        decompress_scalar_single_track(
+            tracks,
+            self.frame0,
+            self.frame1,
+            self.alpha,
+            self.rounding_policy(),
+            track_index as usize,
+            writer,
+        )
     }
 
     #[inline(always)]
@@ -3738,6 +3787,138 @@ fn decompress_scalar_frames<W: TrackWriter>(
     let data = tracks.as_bytes();
     let num_tracks = tracks.num_tracks() as usize;
     let ttype = tracks.track_type();
+    let sth = tracks.sth();
+
+    let bits_per_frame = sth.bits_per_frame as usize;
+    let meta_off = sth.meta_off as usize;
+    let cp = sth.const_off as usize;
+    let rp = sth.range_off as usize;
+    let anim_base = sth.anim_off as usize;
+
+    let meta_slice = data
+        .get(meta_off..meta_off + num_tracks)
+        .ok_or(GidgeeError::CorruptedHeader("scalar metadata truncated"))?;
+    let anim_buf = data.get(anim_base..).ok_or(GidgeeError::CorruptedHeader(
+        "scalar animated stream truncated",
+    ))?;
+
+    let same_frame = frame1 == frame0;
+    let f0_base = (frame0 as usize)
+        .checked_mul(bits_per_frame)
+        .ok_or(GidgeeError::CorruptedHeader("scalar bit offset overflow"))?;
+    let f1_base = if same_frame {
+        f0_base
+    } else {
+        (frame1 as usize)
+            .checked_mul(bits_per_frame)
+            .ok_or(GidgeeError::CorruptedHeader("scalar bit offset overflow"))?
+    };
+
+    if let Some(target_idx) = target_track {
+        return decompress_scalar_single_track(
+            tracks,
+            frame0,
+            frame1,
+            alpha,
+            rounding_policy,
+            target_idx,
+            writer,
+        );
+    }
+
+    match ttype {
+        TrackType8::Float1f => decompress_scalar_all_typed::<1, false, W>(
+            data,
+            meta_slice,
+            anim_buf,
+            sth.all_simple_var,
+            bits_per_frame,
+            cp,
+            rp,
+            f0_base,
+            f1_base,
+            same_frame,
+            alpha,
+            rounding_policy,
+            writer,
+        ),
+        TrackType8::Float2f => decompress_scalar_all_typed::<2, false, W>(
+            data,
+            meta_slice,
+            anim_buf,
+            sth.all_simple_var,
+            bits_per_frame,
+            cp,
+            rp,
+            f0_base,
+            f1_base,
+            same_frame,
+            alpha,
+            rounding_policy,
+            writer,
+        ),
+        TrackType8::Float3f => decompress_scalar_all_typed::<3, false, W>(
+            data,
+            meta_slice,
+            anim_buf,
+            sth.all_simple_var,
+            bits_per_frame,
+            cp,
+            rp,
+            f0_base,
+            f1_base,
+            same_frame,
+            alpha,
+            rounding_policy,
+            writer,
+        ),
+        TrackType8::Float4f => decompress_scalar_all_typed::<4, false, W>(
+            data,
+            meta_slice,
+            anim_buf,
+            sth.all_simple_var,
+            bits_per_frame,
+            cp,
+            rp,
+            f0_base,
+            f1_base,
+            same_frame,
+            alpha,
+            rounding_policy,
+            writer,
+        ),
+        TrackType8::Vector4f => decompress_scalar_all_typed::<4, true, W>(
+            data,
+            meta_slice,
+            anim_buf,
+            sth.all_simple_var,
+            bits_per_frame,
+            cp,
+            rp,
+            f0_base,
+            f1_base,
+            same_frame,
+            alpha,
+            rounding_policy,
+            writer,
+        ),
+        _ => Err(GidgeeError::TrackTypeMismatch),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn decompress_scalar_single_track<W: TrackWriter>(
+    tracks: &CompressedTracksView<'_>,
+    frame0: u32,
+    frame1: u32,
+    alpha: f32,
+    rounding_policy: SampleRoundingPolicy,
+    target_idx: usize,
+    writer: &mut W,
+) -> Result<(), GidgeeError> {
+    let data = tracks.as_bytes();
+    let num_tracks = tracks.num_tracks() as usize;
+    let ttype = tracks.track_type();
     let ncomp = ttype.scalar_components();
     let sth = tracks.sth();
 
@@ -3766,93 +3947,14 @@ fn decompress_scalar_frames<W: TrackWriter>(
             .ok_or(GidgeeError::CorruptedHeader("scalar bit offset overflow"))?
     };
 
-    if target_track.is_none() {
-        return match ttype {
-            TrackType8::Float1f => decompress_scalar_all_typed::<1, false, W>(
-                data,
-                meta_slice,
-                anim_buf,
-                sth.all_simple_var,
-                bits_per_frame,
-                cp,
-                rp,
-                f0_base,
-                f1_base,
-                same_frame,
-                alpha,
-                rounding_policy,
-                writer,
-            ),
-            TrackType8::Float2f => decompress_scalar_all_typed::<2, false, W>(
-                data,
-                meta_slice,
-                anim_buf,
-                sth.all_simple_var,
-                bits_per_frame,
-                cp,
-                rp,
-                f0_base,
-                f1_base,
-                same_frame,
-                alpha,
-                rounding_policy,
-                writer,
-            ),
-            TrackType8::Float3f => decompress_scalar_all_typed::<3, false, W>(
-                data,
-                meta_slice,
-                anim_buf,
-                sth.all_simple_var,
-                bits_per_frame,
-                cp,
-                rp,
-                f0_base,
-                f1_base,
-                same_frame,
-                alpha,
-                rounding_policy,
-                writer,
-            ),
-            TrackType8::Float4f => decompress_scalar_all_typed::<4, false, W>(
-                data,
-                meta_slice,
-                anim_buf,
-                sth.all_simple_var,
-                bits_per_frame,
-                cp,
-                rp,
-                f0_base,
-                f1_base,
-                same_frame,
-                alpha,
-                rounding_policy,
-                writer,
-            ),
-            TrackType8::Vector4f => decompress_scalar_all_typed::<4, true, W>(
-                data,
-                meta_slice,
-                anim_buf,
-                sth.all_simple_var,
-                bits_per_frame,
-                cp,
-                rp,
-                f0_base,
-                f1_base,
-                same_frame,
-                alpha,
-                rounding_policy,
-                writer,
-            ),
-            _ => Err(GidgeeError::TrackTypeMismatch),
-        };
-    }
-
     let is_per_track_round = rounding_policy == SampleRoundingPolicy::PerTrack;
     let const_stride = 4 * ncomp;
     let range_stride = 8 * ncomp;
     let mut bit_in_frame = 0_usize;
 
-    for (i, &meta_byte) in meta_slice.iter().enumerate() {
+    let mut i = 0_usize;
+    while i < num_tracks {
+        let meta_byte = meta_slice[i];
         let br = meta_byte & 0x1F;
         if br > 24 {
             return Err(GidgeeError::CorruptedHeader("invalid scalar bit rate"));
@@ -3866,7 +3968,7 @@ fn decompress_scalar_frames<W: TrackWriter>(
             extra + usize::from(nb) * ncomp
         };
 
-        if target_track != Some(i) {
+        if target_idx != i {
             if br == 0 {
                 cp = cp
                     .checked_add(const_stride)
@@ -3879,6 +3981,7 @@ fn decompress_scalar_frames<W: TrackWriter>(
             bit_in_frame = bit_in_frame
                 .checked_add(track_bits)
                 .ok_or(GidgeeError::CorruptedHeader("scalar bit offset overflow"))?;
+            i += 1;
             continue;
         }
 
@@ -3899,12 +4002,14 @@ fn decompress_scalar_frames<W: TrackWriter>(
                 .get(cp..cp + const_stride)
                 .ok_or(GidgeeError::CorruptedHeader("scalar const truncated"))?;
             let mut v = [0.0_f32; 4];
-            for (k, slot) in v.iter_mut().enumerate().take(ncomp) {
+            let mut k = 0_usize;
+            while k < ncomp && k < 4 {
                 let val = read_f32_le(cblk, k * 4)?;
                 if !val.is_finite() {
                     return Err(GidgeeError::CorruptedHeader("non-finite scalar const"));
                 }
-                *slot = val;
+                v[k] = val;
+                k += 1;
             }
             v
         } else if br == 24 {
@@ -3918,7 +4023,8 @@ fn decompress_scalar_frames<W: TrackWriter>(
                 .checked_add(off_in_frame)
                 .ok_or(GidgeeError::CorruptedHeader("scalar bit offset overflow"))?;
             let mut v = [0.0_f32; 4];
-            for (k, slot) in v.iter_mut().enumerate().take(ncomp) {
+            let mut k = 0_usize;
+            while k < ncomp && k < 4 {
                 let a0 = read_raw_f32_be(anim_buf, bo0 + 32 * k)?;
                 let val = if same_frame || eff_alpha <= 0.0 {
                     a0
@@ -3929,7 +4035,8 @@ fn decompress_scalar_frames<W: TrackWriter>(
                 if !val.is_finite() {
                     return Err(GidgeeError::CorruptedHeader("non-finite scalar raw sample"));
                 }
-                *slot = val;
+                v[k] = val;
+                k += 1;
             }
             v
         } else {
